@@ -1,0 +1,36 @@
+# Build output
+build/
+app/build/
+.gradle/
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+output-metadata.json
+
+# Machine-specific
+local.properties
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.hprof
+
+# Signing material — never commit
+*.jks
+*.keystore
+*.p12
+*.pem
+keystore.properties
+signing.properties
+
+# Secrets / tokens
+.env
+*.token
+
+# Local scratch
+_backup_before_claude/
