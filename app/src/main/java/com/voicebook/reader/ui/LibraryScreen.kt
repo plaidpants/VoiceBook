@@ -189,7 +189,7 @@ fun LibraryScreen(
                 ) {
                     Icon(Icons.Default.FolderOpen, contentDescription = null)
                     Spacer(modifier = Modifier.width(10.dp))
-                    Text("Open Ebook (EPUB or TXT)", style = MaterialTheme.typography.titleMedium)
+                    Text("Open Ebook (EPUB, DOCX or TXT)", style = MaterialTheme.typography.titleMedium)
                 }
             }
 
@@ -281,7 +281,7 @@ fun LibraryScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Tap \"Open Ebook\" above to select an .epub or .txt file from your phone.",
+                                text = "Tap \"Open Ebook\" above to select an .epub, .docx or .txt file from your phone.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

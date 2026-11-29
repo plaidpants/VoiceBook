@@ -31,6 +31,10 @@ object ChatterboxVoices {
         ChatterboxVoice("bm_fable", "Fable", "Male", "British", "Storyteller")
     )
 
+    /** Display name for a built-in or custom (cloned) voice code. */
+    fun nameFor(code: String): String =
+        if (CustomVoiceLibrary.isCustom(code)) CustomVoiceLibrary.displayName(code) else findByCode(code).name
+
     fun findByCode(code: String): ChatterboxVoice =
         allVoices.firstOrNull { it.code == code } ?: allVoices.first()
 }

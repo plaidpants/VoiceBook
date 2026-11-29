@@ -60,6 +60,8 @@ import com.voicebook.reader.tts.PhononInstallState
 import com.voicebook.reader.tts.PhononVoices
 import com.voicebook.reader.tts.ChatterboxInstallState
 import com.voicebook.reader.tts.ChatterboxVoices
+import com.voicebook.reader.tts.CustomVoice
+import androidx.compose.runtime.LaunchedEffect
 import com.voicebook.reader.tts.Phonon40mInstallState
 import com.voicebook.reader.tts.Phonon40mModelManager
 import androidx.compose.material3.OutlinedTextField
@@ -84,6 +86,9 @@ fun VoiceSettingsSheet(
     onSelectSupertonicVoice: (Int) -> Unit,
     onSelectPhononVoice: (String) -> Unit,
     onSelectChatterboxVoice: (String) -> Unit,
+    customVoices: List<CustomVoice>,
+    onPickVoiceFolder: () -> Unit,
+    onRefreshCustomVoices: () -> Unit,
     onSelectSystemVoice: (String) -> Unit,
     onSpeedChange: (Float) -> Unit,
     onVolumeChange: (Float) -> Unit,
@@ -101,6 +106,7 @@ fun VoiceSettingsSheet(
     onDeletePhonon40m: () -> Unit
 ) {
     var hfToken by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { onRefreshCustomVoices() }
     val uriHandler = LocalUriHandler.current
     var genderFilter by remember { mutableStateOf("All") }
     var accentFilter by remember { mutableStateOf("All") }
@@ -648,6 +654,49 @@ fun VoiceSettingsSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                item {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("Your voices (voice cloning)", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = if (preferences.chatterboxVoiceFolderUri == null) {
+                            "Pick a folder of audio clips (wav, mp3, m4a…). Each clip becomes a voice. Best results: 5–10 s of one person speaking clearly, no music. Only use voices you have permission to use."
+                        } else {
+                            "${customVoices.size} clip(s) found. Clips are trimmed to 10 s; the first use of each takes a few extra seconds. Only use voices you have permission to use."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row {
+                        TextButton(onClick = onPickVoiceFolder) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (preferences.chatterboxVoiceFolderUri == null) "Choose voice folder" else "Change folder")
+                        }
+                        if (preferences.chatterboxVoiceFolderUri != null) {
+                            TextButton(onClick = onRefreshCustomVoices) { Text("Rescan") }
+                        }
+                    }
+                }
+                items(customVoices, key = { "cbc_" + it.code }) { voice ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectChatterboxVoice(voice.code) }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = preferences.chatterboxVoiceCode == voice.code,
+                            onClick = { onSelectChatterboxVoice(voice.code) }
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = voice.name, fontWeight = FontWeight.Medium)
+                    }
+                }
+                item {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("Built-in voices", style = MaterialTheme.typography.titleSmall)
+                }
                 items(ChatterboxVoices.allVoices, key = { "cb_" + it.code }) { voice ->
                     Row(
                         modifier = Modifier
@@ -760,7 +809,7 @@ fun DisplaySettingsSheet(
             Slider(
                 value = preferences.fontSizeSp,
                 onValueChange = onFontSizeChange,
-                valueRange = 14f..30f
+                valueRange = 10f..30f
             )
 
             Text(

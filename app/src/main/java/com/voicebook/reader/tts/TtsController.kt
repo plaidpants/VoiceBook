@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.PlaybackParams
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -24,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,6 +49,37 @@ data class PlaybackUiState(
 )
 
 private const val AHEAD_BUFFER = 3
+
+/**
+ * How much text each engine gets per synthesis call. Bigger groups sound more connected but take
+ * longer before the first audio, and a slow engine stalls longer if it falls behind.
+ *
+ * @param shortChars a sentence this short (or a group this short so far) may be grouped
+ * @param maxChars upper bound for one call
+ * @param softenInnerStops join grouped statements with ';' instead of '.' — for Kokoro, whose
+ *   sherpa-onnx front end otherwise re-splits at every . ! ? and synthesizes each piece alone
+ */
+private data class GroupLimits(
+    val shortChars: Int,
+    val maxChars: Int,
+    val maxSentences: Int,
+    val softenInnerStops: Boolean = false
+)
+
+private fun groupLimitsFor(engine: TtsEngineType): GroupLimits = when (engine) {
+    // Kokoro: long calls (300 chars) sounded staticky on device and fell behind, so keep them
+    // small — the same budget it had when it sounded best.
+    TtsEngineType.KOKORO_AI -> GroupLimits(shortChars = 60, maxChars = 160, maxSentences = 4, softenInnerStops = false)
+    // Supertonic chunks long text itself and is fast; same budget as Kokoro.
+    TtsEngineType.SUPERTONIC_AI -> GroupLimits(shortChars = 80, maxChars = 300, maxSentences = 5)
+    // Phonon: the model card asks for at most ~50 tokens (~200 chars) per call.
+    TtsEngineType.PHONON_31M -> GroupLimits(shortChars = 60, maxChars = 160, maxSentences = 4)
+    TtsEngineType.PHONON_40M -> GroupLimits(shortChars = 60, maxChars = 180, maxSentences = 4)
+    // Chatterbox is non-streaming and barely real-time on phones: keep calls small so
+    // audio starts sooner and a stall is short.
+    TtsEngineType.CHATTERBOX_NANO -> GroupLimits(shortChars = 50, maxChars = 140, maxSentences = 3)
+    TtsEngineType.SYSTEM_TTS -> GroupLimits(shortChars = 0, maxChars = 0, maxSentences = 1)
+}
 
 class TtsController(
     private val context: Context,
@@ -91,6 +124,15 @@ class TtsController(
 
     init {
         initSystemTts()
+        PlaybackRemote.handler = { command ->
+            when (command) {
+                PlaybackRemote.Command.PLAY_PAUSE -> togglePlayPause()
+                PlaybackRemote.Command.PLAY -> if (!_playbackState.value.isPlaying) togglePlayPause()
+                PlaybackRemote.Command.PAUSE -> if (_playbackState.value.isPlaying) pause()
+                PlaybackRemote.Command.NEXT -> stepSentence(1)
+                PlaybackRemote.Command.PREVIOUS -> stepSentence(-1)
+            }
+        }
         scope.launch {
             modelManager.state.collectLatest { state ->
                 if (state is ModelInstallState.Installed) {
@@ -177,9 +219,39 @@ class TtsController(
         )
     }
 
+    /** Set when the engine/voice changes mid-playback; the loops restart at the next sentence. */
+    @Volatile private var restartPending = false
+
+    private fun needsRestart(old: ReaderPreferences, new: ReaderPreferences): Boolean {
+        if (old.engineType != new.engineType) return true
+        return when (new.engineType) {
+            // These two bake speed into the audio they pre-synthesize, so speed counts too.
+            TtsEngineType.KOKORO_AI -> old.kokoroSpeakerId != new.kokoroSpeakerId || old.speechSpeed != new.speechSpeed
+            TtsEngineType.SUPERTONIC_AI -> old.supertonicSpeakerId != new.supertonicSpeakerId || old.speechSpeed != new.speechSpeed
+            TtsEngineType.PHONON_31M, TtsEngineType.PHONON_40M -> old.phononVoiceCode != new.phononVoiceCode
+            TtsEngineType.CHATTERBOX_NANO -> old.chatterboxVoiceCode != new.chatterboxVoiceCode
+            TtsEngineType.SYSTEM_TTS -> old.systemVoiceName != new.systemVoiceName
+        }
+    }
+
+    /**
+     * Called by every playback loop before it starts sentence [idx]. If the voice or engine changed,
+     * hand over to a fresh playFrom(idx) (discarding audio pre-made with the old voice) and return true.
+     */
+    private fun consumeRestart(idx: Int): Boolean {
+        if (!restartPending) return false
+        restartPending = false
+        scope.launch { playFrom(idx) }
+        return true
+    }
+
     fun updatePreferences(prefs: ReaderPreferences) {
+        val old = currentPrefs
         currentPrefs = prefs
+        if (_playbackState.value.isPlaying && needsRestart(old, prefs)) restartPending = true
         activeAudioTrack?.setVolume(prefs.volume.coerceIn(0f, 1f))
+        // Speed changes take effect immediately on time-stretched engines, mid-sentence.
+        activeAudioTrack?.let { if (activeTrackTimeStretch) applyTimeStretch(it, prefs.speechSpeed) }
         systemTts?.setSpeechRate(prefs.speechSpeed.coerceIn(0.5f, 2.0f))
     }
 
@@ -191,7 +263,7 @@ class TtsController(
             ?: 0
 
         val wasPlaying = _playbackState.value.isPlaying
-        pause()
+        if (!wasPlaying) pause() // when playing, playFrom() below stops the old audio itself
         _playbackState.value = _playbackState.value.copy(
             currentPageIndex = safePage,
             currentSentenceIndex = resolvedSentence,
@@ -216,6 +288,7 @@ class TtsController(
         if (book.allSentences.isEmpty()) return
         val startIdx = sentenceIndex.coerceIn(0, book.allSentences.lastIndex)
 
+        restartPending = false
         playbackJob?.cancel()
         stopAudioTrackAndSystemTts()
 
@@ -229,7 +302,11 @@ class TtsController(
         onProgressChanged(startSentence.pageIndex, startIdx)
         ReaderPlaybackService.start(context, book.title, startSentence.pageIndex + 1, book.totalPages)
 
-        playbackJob = scope.launch {
+        realtimeFactor = null
+        val player = StreamPlayer()
+        activePlayer = player
+        playbackJob = scope.launch(player) {
+          try {
             when (currentPrefs.engineType) {
                 TtsEngineType.KOKORO_AI -> {
                     val installState = modelManager.state.value
@@ -330,6 +407,14 @@ class TtsController(
                     runSystemTtsLoop(book, startIdx)
                 }
             }
+          } finally {
+            // Let the last sentence finish (natural end / engine switch), then free the track.
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                player.drain(currentPrefs.speechSpeed.coerceIn(0.5f, 2.0f))
+                player.release()
+                if (activePlayer === player) activePlayer = null
+            }
+          }
         }
     }
 
@@ -366,6 +451,7 @@ class TtsController(
                 return@withLock kokoroTts
             }
             withContext(Dispatchers.IO) {
+                releaseHeavyEngines()
                 kokoroTts?.release()
                 val kokoroConfig = OfflineTtsKokoroModelConfig(
                     model = files.modelPath,
@@ -404,6 +490,7 @@ class TtsController(
                 return@withLock supertonicTts
             }
             withContext(Dispatchers.IO) {
+                releaseHeavyEngines()
                 supertonicTts?.release()
                 val supertonicConfig = OfflineTtsSupertonicModelConfig(
                     durationPredictor = files.durationPredictorPath,
@@ -466,83 +553,14 @@ class TtsController(
             return
         }
 
-        // Synthesis runs ahead of playback in its own coroutine and keeps up to
-        // AHEAD_BUFFER sentences ready, so short sentences "bank" time for long ones
-        // instead of the engine sitting idle after preparing just one sentence.
-        val buffer = Channel<Pair<Int, GeneratedAudio?>>(capacity = AHEAD_BUFFER)
-        val producer = scope.launch(Dispatchers.Default) {
-            try {
-                var i = startIdx
-                while (isActive && i < book.allSentences.size) {
-                    buffer.send(i to synthesizeSentence(tts, book.allSentences[i].text, isSupertonic))
-                    i++
-                }
-                buffer.close()
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                buffer.close(t)
+        runPipelinedLoop(
+            book, startIdx, timeStretch = false,
+            label = {
+                if (isSupertonic) "Supertonic AI (${SupertonicVoices.findBySpeakerId(currentPrefs.supertonicSpeakerId).name})"
+                else "Kokoro-82M AI (${KokoroVoices.findBySpeakerId(currentPrefs.kokoroSpeakerId).name})"
             }
-        }
-        var idx = startIdx
-
-        try {
-            while (scope.isActive && idx < book.allSentences.size) {
-                val sentence = book.allSentences[idx]
-                val liveLabel = if (isSupertonic) {
-                    "Supertonic AI (${SupertonicVoices.findBySpeakerId(currentPrefs.supertonicSpeakerId).name})"
-                } else {
-                    "Kokoro-82M AI (${KokoroVoices.findBySpeakerId(currentPrefs.kokoroSpeakerId).name})"
-                }
-                _playbackState.value = _playbackState.value.copy(
-                    currentSentenceIndex = idx,
-                    currentPageIndex = sentence.pageIndex,
-                    activeEngineLabel = liveLabel
-                )
-                onProgressChanged(sentence.pageIndex, idx)
-                ReaderPlaybackService.update(context, book.title, sentence.pageIndex + 1, book.totalPages)
-
-                var received = buffer.tryReceive()
-                if (received.isFailure && !received.isClosed) {
-                    // Nothing ready yet: show the spinner while we wait for the engine.
-                    _playbackState.value = _playbackState.value.copy(isSynthesizing = true)
-                    received = buffer.receiveCatching()
-                }
-                if (received.isClosed) {
-                    received.exceptionOrNull()?.let { throw it }
-                    break
-                }
-                val (_, currentAudio) = received.getOrThrow()
-                _playbackState.value = _playbackState.value.copy(isSynthesizing = false)
-
-                if (currentAudio != null && currentAudio.samples.isNotEmpty()) {
-                    playFloatPcmBlocking(currentAudio.samples, currentAudio.sampleRate)
-                }
-
-                idx++
-            }
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            _playbackState.value = _playbackState.value.copy(
-                isPlaying = false,
-                isSynthesizing = false,
-                errorMessage = "TTS synthesis error: ${t.message ?: t::class.java.simpleName}"
-            )
-            ReaderPlaybackService.stop(context)
-            return
-        } finally {
-            producer.cancel()
-            buffer.cancel()
-            stopAudioTrackAndSystemTts()
-        }
-
-        if (idx >= book.allSentences.size) {
-            _playbackState.value = _playbackState.value.copy(
-                isPlaying = false,
-                isSynthesizing = false
-            )
-            ReaderPlaybackService.stop(context)
+        ) { text ->
+            synthesizeSentence(tts, text, isSupertonic)?.let { Pcm(it.samples, it.sampleRate) }
         }
     }
 
@@ -598,56 +616,61 @@ class TtsController(
         return out.ifEmpty { listOf(trimmed) }
     }
 
-    private suspend fun playFloatPcmBlocking(samples: FloatArray, sampleRate: Int) {
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
-            val minBuf = AudioTrack.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_FLOAT
-            ).coerceAtLeast(8192)
+    /** True while the playing track applies speed itself (engines without a native speed control). */
+    @Volatile private var activeTrackTimeStretch = false
 
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
-                .setBufferSizeInBytes(minBuf)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
+    private fun applyTimeStretch(track: AudioTrack, speed: Float) {
+        runCatching {
+            track.playbackParams = PlaybackParams()
+                .allowDefaults()
+                .setSpeed(speed.coerceIn(0.5f, 2.0f))
+                .setPitch(1.0f) // change tempo only, keep the voice's pitch
+        }
+    }
 
+    /**
+     * Plays PCM. When [timeStretch] is true the speech-speed preference is applied here with
+     * Android's pitch-preserving time-stretch, for engines whose models have no speed input
+     * (Chatterbox, Phonon). Kokoro/Supertonic/System TTS apply speed during synthesis instead.
+     */
+    private suspend fun playFloatPcmBlocking(
+        samples: FloatArray,
+        sampleRate: Int,
+        timeStretch: Boolean = false,
+        sentenceLengths: IntArray? = null,
+        onSentence: (Int) -> Unit = {}
+    ) {
+        val player = kotlin.coroutines.coroutineContext[StreamPlayer] ?: return
+        val audio = StreamPlayer.trimSilence(samples, sampleRate)
+        // Where each later sentence of a group starts, by its share of the characters.
+        val marks: IntArray = if (sentenceLengths == null || sentenceLengths.size < 2) IntArray(0) else {
+            val total = sentenceLengths.sum().toDouble()
+            var acc = 0
+            IntArray(sentenceLengths.size - 1) { k ->
+                acc += sentenceLengths[k]
+                (audio.size * (acc / total)).toInt()
+            }
+        }
+        var nextMark = 0
+        kotlinx.coroutines.withContext(audioDispatcher) {
+            val track = player.obtain(sampleRate)
             activeAudioTrack = track
+            activeTrackTimeStretch = timeStretch
             track.setVolume(currentPrefs.volume.coerceIn(0f, 1f))
-            track.play()
-
-            try {
-                var offset = 0
-                val chunkSize = 2048
-                while (isActive && offset < samples.size) {
-                    val count = minOf(chunkSize, samples.size - offset)
-                    val written = track.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
-                    if (written <= 0) break
-                    offset += written
-                }
-                if (isActive) {
-                    track.stop()
-                }
-            } finally {
-                if (activeAudioTrack === track) {
-                    activeAudioTrack = null
-                }
-                runCatching {
-                    track.pause()
-                    track.flush()
-                    track.release()
+            if (timeStretch) applyTimeStretch(track, currentPrefs.speechSpeed)
+            // Written straight after the previous sentence into the same, still-playing track:
+            // no setup or drain between sentences. Blocks only while the small buffer is full.
+            var offset = 0
+            val chunkSize = 2048
+            while (isActive && !player.interrupted && offset < audio.size) {
+                val count = minOf(chunkSize, audio.size - offset)
+                val written = track.write(audio, offset, count, AudioTrack.WRITE_BLOCKING)
+                if (written <= 0) break
+                offset += written
+                player.addWritten(written)
+                while (nextMark < marks.size && offset >= marks[nextMark]) {
+                    nextMark++
+                    onSentence(nextMark)
                 }
             }
         }
@@ -672,6 +695,7 @@ class TtsController(
 
         var idx = startIdx
         while (scope.isActive && idx < book.allSentences.size) {
+                if (idx != startIdx && consumeRestart(idx)) return
             val sentence = book.allSentences[idx]
             _playbackState.value = _playbackState.value.copy(
                 currentSentenceIndex = idx,
@@ -698,17 +722,27 @@ class TtsController(
         }
     }
 
+    /**
+     * Audio is written from one dedicated thread at Android's audio priority, so the speaker is
+     * fed on time even while synthesis keeps every other core busy.
+     */
+    private val audioDispatcher = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+            r.run()
+        }, "voicebook-audio")
+    }.asCoroutineDispatcher()
+
+    /** The current session's audio stream (see StreamPlayer). */
+    @Volatile private var activePlayer: StreamPlayer? = null
+
     private fun stopAudioTrackAndSystemTts() {
         pendingUtteranceSignal?.cancel()
         pendingUtteranceSignal = null
         runCatching { systemTts?.stop() }
-        activeAudioTrack?.let { track ->
-            runCatching {
-                track.pause()
-                track.flush()
-                track.release()
-            }
-        }
+        // Mute + pause + flush (no click, unblocks the writer). The session coroutine releases
+        // the track itself once it has stopped writing; releasing mid-write caused the skip glitch.
+        activePlayer?.interrupt()
         activeAudioTrack = null
     }
 
@@ -764,72 +798,20 @@ class TtsController(
             return
         }
 
-        var nextPrefetch: Deferred<FloatArray>? = null
-        var idx = startIdx
-        try {
-            while (scope.isActive && idx < book.allSentences.size) {
-                val sentence = book.allSentences[idx]
-                val liveVoiceName = PhononVoices.findByCode(currentPrefs.phononVoiceCode).name
-                _playbackState.value = _playbackState.value.copy(
-                    currentSentenceIndex = idx,
-                    currentPageIndex = sentence.pageIndex,
-                    activeEngineLabel = "Phonon 31M ($liveVoiceName)"
-                )
-                onProgressChanged(sentence.pageIndex, idx)
-                ReaderPlaybackService.update(context, book.title, sentence.pageIndex + 1, book.totalPages)
-
-                val samples = if (nextPrefetch != null) {
-                    _playbackState.value = _playbackState.value.copy(isSynthesizing = false)
-                    nextPrefetch.await()
-                } else {
-                    _playbackState.value = _playbackState.value.copy(isSynthesizing = true)
-                    kokoroMutex.withLock {
-                        withContext(Dispatchers.Default) {
-                            engine.synthesize(sentence.text, voiceFile)
-                        }
-                    }
-                }
-                _playbackState.value = _playbackState.value.copy(isSynthesizing = false)
-
-                val lookaheadIndex = idx + 1
-                nextPrefetch = if (lookaheadIndex < book.allSentences.size) {
-                    val nextText = book.allSentences[lookaheadIndex].text
-                    scope.async(Dispatchers.Default) {
-                        kokoroMutex.withLock {
-                            engine.synthesize(nextText, voiceFile)
-                        }
-                    }
-                } else {
-                    null
-                }
-
-                if (samples.isNotEmpty()) {
-                    playFloatPcmBlocking(samples, PhononEngine.SAMPLE_RATE)
-                }
-                idx++
+        runPipelinedLoop(
+            book, startIdx, timeStretch = true,
+            label = { "Phonon 31M (${PhononVoices.findByCode(currentPrefs.phononVoiceCode).name})" }
+        ) { text ->
+            kokoroMutex.withLock {
+                withContext(Dispatchers.Default) { Pcm(engine.synthesize(text, voiceFile), PhononEngine.SAMPLE_RATE) }
             }
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            _playbackState.value = _playbackState.value.copy(
-                isPlaying = false,
-                isSynthesizing = false,
-                errorMessage = "Phonon 31M synthesis error: ${t.message ?: t::class.java.simpleName}"
-            )
-            ReaderPlaybackService.stop(context)
-            return
-        } finally {
-            nextPrefetch?.cancel()
-            stopAudioTrackAndSystemTts()
         }
+    }
 
-        if (idx >= book.allSentences.size) {
-            _playbackState.value = _playbackState.value.copy(
-                isPlaying = false,
-                isSynthesizing = false
-            )
-            ReaderPlaybackService.stop(context)
-        }
+    /** Chatterbox (~600 MB) and Phonon 40M stay loaded otherwise; free them when switching away. */
+    private fun releaseHeavyEngines() {
+        chatterboxEngine?.release(); chatterboxEngine = null; loadedChatterboxRoot = null
+        phonon40mEngine?.release(); phonon40mEngine = null
     }
 
     private suspend fun ensureChatterboxLoaded(): ChatterboxEngine? {
@@ -886,28 +868,92 @@ class TtsController(
             ReaderPlaybackService.stop(context)
             return
         }
-        runPipelinedLoop(book, startIdx, label, Phonon40mEngine.SAMPLE_RATE) { text -> engine.synthesize(text) }
+        runPipelinedLoop(book, startIdx, timeStretch = true, label = { label }) { text ->
+            kokoroMutex.withLock {
+                withContext(Dispatchers.Default) { Pcm(engine.synthesize(text), Phonon40mEngine.SAMPLE_RATE) }
+            }
+        }
+    }
+
+    private class Pcm(val samples: FloatArray, val sampleRate: Int)
+
+    @Volatile private var realtimeFactor: Double? = null
+
+    /** One synthesis call: sentences [first]..[last], spoken together. */
+    private class SpeechUnit(val first: Int, val last: Int, val text: String, val lengths: IntArray)
+
+    /**
+     * Groups short sentences so they're synthesized in one call and sound connected ("No. Not yet.
+     * Wait." read as a phrase rather than three isolated clips). Only consecutive sentences in the
+     * same paragraph and page are grouped; a sentence joins if it or the group so far is short,
+     * the total stays under the engine's maxChars, with at most maxSentences (see groupLimitsFor).
+     */
+    private fun buildUnit(book: ParsedBook, first: Int, limits: GroupLimits): SpeechUnit {
+        val s0 = book.allSentences[first]
+        var last = first
+        var len = s0.text.trim().length
+        while (last + 1 < book.allSentences.size && last - first + 1 < limits.maxSentences) {
+            val next = book.allSentences[last + 1]
+            if (next.paragraphIndex != s0.paragraphIndex || next.pageIndex != s0.pageIndex) break
+            val nextLen = next.text.trim().length
+            val short = nextLen <= limits.shortChars || len <= limits.shortChars
+            if (!short || len + 1 + nextLen > limits.maxChars) break
+            len += 1 + nextLen
+            last++
+        }
+        val parts = (first..last).map { book.allSentences[it].text.trim() }
+        val spoken = parts.mapIndexed { i, part ->
+            // A plain full stop inside the group becomes ';' so Kokoro reads the group as one
+            // phrase. Questions, exclamations, ellipses and quoted endings are left alone.
+            if (limits.softenInnerStops && i < parts.lastIndex && part.endsWith(".") && !part.endsWith("..")) {
+                part.dropLast(1) + ";"
+            } else {
+                part
+            }
+        }
+        return SpeechUnit(first, last, spoken.joinToString(" "), IntArray(parts.size) { parts[it].length.coerceAtLeast(1) })
+    }
+
+    private fun showSentence(book: ParsedBook, idx: Int, label: String) {
+        val sentence = book.allSentences[idx]
+        _playbackState.value = _playbackState.value.copy(
+            currentSentenceIndex = idx,
+            currentPageIndex = sentence.pageIndex,
+            activeEngineLabel = label
+        )
+        onProgressChanged(sentence.pageIndex, idx)
+        ReaderPlaybackService.update(context, book.title, sentence.pageIndex + 1, book.totalPages)
     }
 
     /**
-     * Generic read-ahead playback: a producer synthesizes up to AHEAD_BUFFER sentences ahead
-     * (one at a time, under the shared engine mutex) while the consumer plays them in order.
+     * Read-ahead playback used by all neural engines: a producer synthesizes up to AHEAD_BUFFER
+     * units ahead (short sentences grouped, see buildUnit) while the consumer streams them
+     * gaplessly. Inside a group, the highlight advances sentence by sentence, at points
+     * estimated from each sentence's share of the text.
      */
     private suspend fun runPipelinedLoop(
         book: ParsedBook,
         startIdx: Int,
-        label: String,
-        sampleRate: Int,
-        synth: (String) -> FloatArray
+        timeStretch: Boolean,
+        label: () -> String,
+        synth: suspend (String) -> Pcm?
     ) {
-        val buffer = Channel<FloatArray>(capacity = AHEAD_BUFFER)
+        val limits = groupLimitsFor(currentPrefs.engineType)
+        val buffer = Channel<Pair<SpeechUnit, Pcm?>>(capacity = AHEAD_BUFFER)
         val producer = scope.launch(Dispatchers.Default) {
             try {
                 var i = startIdx
                 while (isActive && i < book.allSentences.size) {
-                    val text = book.allSentences[i].text
-                    buffer.send(kokoroMutex.withLock { synth(text) })
-                    i++
+                    val unit = buildUnit(book, i, limits)
+                    val t0 = System.nanoTime()
+                    val pcm = synth(unit.text)
+                    val secs = (System.nanoTime() - t0) / 1e9
+                    if (pcm != null && pcm.samples.isNotEmpty() && secs > 0) {
+                        // >1 means this engine makes audio faster than it plays (it can keep up).
+                        realtimeFactor = (pcm.samples.size / pcm.sampleRate.toDouble()) / secs
+                    }
+                    buffer.send(unit to pcm)
+                    i = unit.last + 1
                 }
                 buffer.close()
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -919,14 +965,9 @@ class TtsController(
         var idx = startIdx
         try {
             while (scope.isActive && idx < book.allSentences.size) {
-                val sentence = book.allSentences[idx]
-                _playbackState.value = _playbackState.value.copy(
-                    currentSentenceIndex = idx,
-                    currentPageIndex = sentence.pageIndex,
-                    activeEngineLabel = label
-                )
-                onProgressChanged(sentence.pageIndex, idx)
-                ReaderPlaybackService.update(context, book.title, sentence.pageIndex + 1, book.totalPages)
+                if (idx != startIdx && consumeRestart(idx)) return
+                val liveLabel = label() + (realtimeFactor?.let { " · %.1f× real-time".format(it) } ?: "")
+                showSentence(book, idx, liveLabel)
 
                 var received = buffer.tryReceive()
                 if (received.isFailure && !received.isClosed) {
@@ -937,10 +978,16 @@ class TtsController(
                     received.exceptionOrNull()?.let { throw it }
                     break
                 }
-                val samples = received.getOrThrow()
+                val (unit, pcm) = received.getOrThrow()
                 _playbackState.value = _playbackState.value.copy(isSynthesizing = false)
-                if (samples.isNotEmpty()) playFloatPcmBlocking(samples, sampleRate)
-                idx++
+
+                if (pcm != null && pcm.samples.isNotEmpty()) {
+                    playFloatPcmBlocking(pcm.samples, pcm.sampleRate, timeStretch, unit.lengths) { k ->
+                        // Called from the audio thread as playback crosses into sentence k of the group.
+                        scope.launch { if (_playbackState.value.isPlaying) showSentence(book, unit.first + k, liveLabel) }
+                    }
+                }
+                idx = unit.last + 1
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
@@ -948,14 +995,13 @@ class TtsController(
             _playbackState.value = _playbackState.value.copy(
                 isPlaying = false,
                 isSynthesizing = false,
-                errorMessage = "$label synthesis error: ${t.message ?: t::class.java.simpleName}"
+                errorMessage = "${label()} synthesis error: ${t.message ?: t::class.java.simpleName}"
             )
             ReaderPlaybackService.stop(context)
             return
         } finally {
             producer.cancel()
             buffer.cancel()
-            stopAudioTrackAndSystemTts()
         }
         if (idx >= book.allSentences.size) {
             _playbackState.value = _playbackState.value.copy(isPlaying = false, isSynthesizing = false)
@@ -969,6 +1015,18 @@ class TtsController(
             ?: throw IllegalStateException("Chatterbox Nano is not installed")
         if (code == ChatterboxVoices.DEFAULT_CODE) return java.io.File(files.defaultVoicePath)
         val dir = java.io.File(files.rootDir, "voices").apply { mkdirs() }
+        if (CustomVoiceLibrary.isCustom(code)) {
+            val folder = currentPrefs.chatterboxVoiceFolderUri
+                ?: throw IllegalStateException("No voice sample folder selected")
+            val sample = CustomVoiceLibrary.list(context, android.net.Uri.parse(folder)).firstOrNull { it.code == code }
+                ?: throw IllegalStateException("Sample not found in the voice folder")
+            val key = (code + "|" + sample.size).hashCode().toUInt().toString(16)
+            val out = java.io.File(dir, "custom_$key.wav")
+            if (!out.exists() || out.length() == 0L) {
+                CustomVoiceLibrary.prepareWav(context, sample.uri, out)
+            }
+            return out
+        }
         val out = java.io.File(dir, "$code.wav")
         if (!out.exists() || out.length() == 0L) {
             val tmp = java.io.File(dir, "$code.wav.tmp")
@@ -981,8 +1039,9 @@ class TtsController(
     }
 
     private suspend fun runChatterboxLoop(book: ParsedBook, startIdx: Int) {
-        val voice = ChatterboxVoices.findByCode(currentPrefs.chatterboxVoiceCode)
-        val label = "Chatterbox Nano (${voice.name})"
+        val voiceCode = currentPrefs.chatterboxVoiceCode
+        val voiceName = ChatterboxVoices.nameFor(voiceCode)
+        val label = "Chatterbox Nano ($voiceName)"
         _playbackState.value = _playbackState.value.copy(
             isSynthesizing = true,
             activeEngineLabel = "$label — loading model…"
@@ -1003,10 +1062,10 @@ class TtsController(
         }
 
         val voiceOk = runCatching {
-            val wav = withContext(Dispatchers.IO) { resolveChatterboxVoiceFile(voice.code) }
+            val wav = withContext(Dispatchers.IO) { resolveChatterboxVoiceFile(voiceCode) }
             _playbackState.value = _playbackState.value.copy(activeEngineLabel = "$label — preparing voice…")
             kokoroMutex.withLock {
-                withContext(Dispatchers.Default) { engine.selectVoice(voice.code, wav) }
+                withContext(Dispatchers.Default) { engine.selectVoice(voiceCode, wav) }
             }
         }
         voiceOk.exceptionOrNull()?.let { err ->
@@ -1014,90 +1073,47 @@ class TtsController(
             _playbackState.value = _playbackState.value.copy(
                 isPlaying = false,
                 isSynthesizing = false,
-                errorMessage = "Could not load Chatterbox voice ${voice.name} (${err.message ?: err::class.java.simpleName})."
+                errorMessage = "Could not load Chatterbox voice $voiceName (${err.message ?: err::class.java.simpleName})."
             )
             ReaderPlaybackService.stop(context)
             return
         }
 
-        val buffer = Channel<FloatArray>(capacity = AHEAD_BUFFER)
-        val producer = scope.launch(Dispatchers.Default) {
-            try {
-                var i = startIdx
-                while (isActive && i < book.allSentences.size) {
-                    val text = book.allSentences[i].text
-                    buffer.send(kokoroMutex.withLock { engine.synthesize(text) })
-                    i++
-                }
-                buffer.close()
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                buffer.close(t)
+        runPipelinedLoop(book, startIdx, timeStretch = true, label = { label }) { text ->
+            kokoroMutex.withLock {
+                withContext(Dispatchers.Default) { Pcm(engine.synthesize(text), ChatterboxEngine.SAMPLE_RATE) }
             }
         }
-        var idx = startIdx
-        try {
-            while (scope.isActive && idx < book.allSentences.size) {
-                val sentence = book.allSentences[idx]
-                _playbackState.value = _playbackState.value.copy(
-                    currentSentenceIndex = idx,
-                    currentPageIndex = sentence.pageIndex,
-                    activeEngineLabel = label
-                )
-                onProgressChanged(sentence.pageIndex, idx)
-                ReaderPlaybackService.update(context, book.title, sentence.pageIndex + 1, book.totalPages)
+    }
 
-                var received = buffer.tryReceive()
-                if (received.isFailure && !received.isClosed) {
-                    _playbackState.value = _playbackState.value.copy(isSynthesizing = true)
-                    received = buffer.receiveCatching()
-                }
-                if (received.isClosed) {
-                    received.exceptionOrNull()?.let { throw it }
-                    break
-                }
-                val samples = received.getOrThrow()
-                _playbackState.value = _playbackState.value.copy(isSynthesizing = false)
-
-                if (samples.isNotEmpty()) {
-                    playFloatPcmBlocking(samples, ChatterboxEngine.SAMPLE_RATE)
-                }
-                idx++
-            }
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            _playbackState.value = _playbackState.value.copy(
-                isPlaying = false,
-                isSynthesizing = false,
-                errorMessage = "Chatterbox Nano synthesis error: ${t.message ?: t::class.java.simpleName}"
-            )
-            ReaderPlaybackService.stop(context)
-            return
-        } finally {
-            producer.cancel()
-            buffer.cancel()
-            stopAudioTrackAndSystemTts()
-        }
-
-        if (idx >= book.allSentences.size) {
-            _playbackState.value = _playbackState.value.copy(
-                isPlaying = false,
-                isSynthesizing = false
-            )
-            ReaderPlaybackService.stop(context)
-        }
+    /** Removes the media notification (e.g. when the book is closed). */
+    fun dismissNotification() {
+        ReaderPlaybackService.dismiss(context)
     }
 
     fun release() {
         stop()
+        PlaybackRemote.handler = null
+        ReaderPlaybackService.dismiss(context)
         scope.cancel()
-        runCatching { kokoroTts?.release() }
-        runCatching { supertonicTts?.release() }
-        runCatching { phononEngine?.release() }
-        runCatching { chatterboxEngine?.release() }
-        runCatching { phonon40mEngine?.release() }
         runCatching { systemTts?.shutdown() }
+        // The read-ahead may be inside a native synthesis call right now (it can't be interrupted).
+        // Freeing an engine under it crashes the app, so wait for the engine lock (held for the
+        // whole of every synthesis call) on a background thread, then free everything.
+        val kokoro = kokoroTts; kokoroTts = null
+        val supertonic = supertonicTts; supertonicTts = null
+        val phonon = phononEngine; phononEngine = null
+        val chatterbox = chatterboxEngine; chatterboxEngine = null
+        val phonon40m = phonon40mEngine; phonon40mEngine = null
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            kokoroMutex.withLock {
+                runCatching { kokoro?.release() }
+                runCatching { supertonic?.release() }
+                runCatching { phonon?.release() }
+                runCatching { chatterbox?.release() }
+                runCatching { phonon40m?.release() }
+            }
+            runCatching { audioDispatcher.close() }
+        }
     }
 }

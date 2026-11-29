@@ -64,6 +64,8 @@ private fun VoiceBookApp(
     val phononInstallState by viewModel.phononInstallState.collectAsState()
     val chatterboxInstallState by viewModel.chatterboxInstallState.collectAsState()
     val phonon40mInstallState by viewModel.phonon40mInstallState.collectAsState()
+    val customVoices by viewModel.customVoices.collectAsState()
+    val followPlayback by viewModel.followPlaybackPage.collectAsState()
     val playbackState by viewModel.playbackState.collectAsState()
     val systemVoices by viewModel.systemVoices.collectAsState()
     val activeBook by viewModel.activeBook.collectAsState()
@@ -101,6 +103,15 @@ private fun VoiceBookApp(
         }
     }
 
+    val pickVoiceFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            onTakePersistablePermission(uri)
+            viewModel.setChatterboxVoiceFolder(uri)
+        }
+    }
+
     val importModelLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -130,7 +141,14 @@ private fun VoiceBookApp(
             isLoadingBook = isLoadingBook,
             loadError = loadError,
             onOpenFilePicker = {
-                openBookLauncher.launch(arrayOf("application/epub+zip", "text/plain", "*/*"))
+                openBookLauncher.launch(
+                    arrayOf(
+                        "application/epub+zip",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        "text/plain",
+                        "*/*"
+                    )
+                )
             },
             onOpenRecentBook = viewModel::openRecentBook,
             onDeleteRecentBook = viewModel::removeRecentBook,
@@ -155,7 +173,11 @@ private fun VoiceBookApp(
             onToggleBookmark = viewModel::toggleBookmarkOnCurrentPage,
             onOpenNavigation = { showNavSheet = true },
             onOpenVoiceSettings = { showVoiceSheet = true },
-            onOpenDisplaySettings = { showDisplaySheet = true }
+            onOpenDisplaySettings = { showDisplaySheet = true },
+            followPlayback = followPlayback,
+            onUserScrolledAway = viewModel::stopFollowingPlayback,
+            onReturnToNarration = viewModel::returnToNarration,
+            onFontSizeChange = viewModel::setFontSize
         )
 
         if (showDisplaySheet) {
@@ -202,6 +224,9 @@ private fun VoiceBookApp(
             onSelectSupertonicVoice = viewModel::setSupertonicSpeakerId,
             onSelectPhononVoice = viewModel::setPhononVoiceCode,
             onSelectChatterboxVoice = viewModel::setChatterboxVoiceCode,
+            customVoices = customVoices,
+            onPickVoiceFolder = { pickVoiceFolderLauncher.launch(null) },
+            onRefreshCustomVoices = viewModel::refreshCustomVoices,
             onSelectSystemVoice = viewModel::setSystemVoiceName,
             onSpeedChange = viewModel::setSpeechSpeed,
             onVolumeChange = viewModel::setVolume,

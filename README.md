@@ -1,6 +1,6 @@
 # VoiceBook
 
-An Android ebook reader (EPUB and plain text) that reads books aloud with on-device neural
+An Android ebook reader (EPUB, Word .docx and plain text) that reads books aloud with on-device neural
 text-to-speech. Everything runs on the phone: no account, no cloud, no telemetry.
 
 ## Speech engines

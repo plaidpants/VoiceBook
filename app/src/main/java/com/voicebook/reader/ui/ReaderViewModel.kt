@@ -19,6 +19,12 @@ import com.voicebook.reader.tts.ModelInstallState
 import com.voicebook.reader.tts.PhononInstallState
 import com.voicebook.reader.tts.ChatterboxInstallState
 import com.voicebook.reader.tts.ChatterboxModelManager
+import com.voicebook.reader.tts.CustomVoice
+import com.voicebook.reader.tts.CustomVoiceLibrary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import com.voicebook.reader.tts.Phonon40mInstallState
 import com.voicebook.reader.tts.Phonon40mModelManager
 import com.voicebook.reader.tts.PhononModelManager
@@ -83,11 +89,35 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private val _loadError = MutableStateFlow<String?>(null)
     val loadError: StateFlow<String?> = _loadError.asStateFlow()
 
+    private val _customVoices = MutableStateFlow<List<CustomVoice>>(emptyList())
+    val customVoices: StateFlow<List<CustomVoice>> = _customVoices.asStateFlow()
+
     init {
         viewModelScope.launch {
             repository.preferences.collectLatest { prefs ->
                 ttsController.updatePreferences(prefs)
             }
+        }
+        viewModelScope.launch {
+            repository.preferences.map { it.chatterboxVoiceFolderUri }.distinctUntilChanged().collectLatest {
+                refreshCustomVoices()
+            }
+        }
+    }
+
+    /** Re-scans the voice sample folder (also called when the voice sheet opens). */
+    fun refreshCustomVoices() {
+        viewModelScope.launch {
+            val folder = preferences.value.chatterboxVoiceFolderUri
+            _customVoices.value = if (folder == null) emptyList() else withContext(Dispatchers.IO) {
+                runCatching { CustomVoiceLibrary.list(getApplication<Application>(), Uri.parse(folder)) }.getOrDefault(emptyList())
+            }
+        }
+    }
+
+    fun setChatterboxVoiceFolder(uri: Uri) {
+        viewModelScope.launch {
+            repository.updatePreferences { it.copy(chatterboxVoiceFolderUri = uri.toString()) }
         }
     }
 
@@ -115,6 +145,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     fun closeBook() {
         ttsController.pause()
+        ttsController.dismissNotification()
         _activeBook.value = null
     }
 
@@ -162,6 +193,17 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         ttsController.togglePlayPause()
+    }
+
+    /** The reader scrolled away from the sentence being read: stop auto-following until they return. */
+    fun stopFollowingPlayback() {
+        if (playbackState.value.isPlaying) _followPlaybackPage.value = false
+    }
+
+    /** "Back to narration": jump to the page being read and resume auto-scrolling. */
+    fun returnToNarration() {
+        _followPlaybackPage.value = true
+        _viewingPageIndex.value = playbackState.value.currentPageIndex
     }
 
     fun stepSentence(delta: Int) {
@@ -331,7 +373,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setFontSize(sizeSp: Float) {
         viewModelScope.launch {
-            repository.updatePreferences { it.copy(fontSizeSp = sizeSp.coerceIn(14f, 30f)) }
+            repository.updatePreferences { it.copy(fontSizeSp = sizeSp.coerceIn(10f, 30f)) }
         }
     }
 

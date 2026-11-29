@@ -1,6 +1,26 @@
 package com.voicebook.reader.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.runtime.mutableLongStateOf
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -145,9 +165,48 @@ fun ReaderScreen(
     onToggleBookmark: () -> Unit,
     onOpenNavigation: () -> Unit,
     onOpenVoiceSettings: () -> Unit,
-    onOpenDisplaySettings: () -> Unit
+    onOpenDisplaySettings: () -> Unit,
+    followPlayback: Boolean = true,
+    onUserScrolledAway: () -> Unit = {},
+    onReturnToNarration: () -> Unit = {},
+    onFontSizeChange: (Float) -> Unit = {}
 ) {
+    // Pinch-to-zoom text size: previewed live while pinching, saved when the fingers lift.
+    var pinchFontSp by remember { mutableStateOf<Float?>(null) }
+    LaunchedEffect(preferences.fontSizeSp) { pinchFontSp = null }
+    val savedFontSp = rememberUpdatedState(preferences.fontSizeSp)
+    val onFontSizeChangeState = rememberUpdatedState(onFontSizeChange)
+    val textPrefs = pinchFontSp?.let { preferences.copy(fontSizeSp = it) } ?: preferences
+
     val colors = themeColorsFor(preferences.theme)
+    // Each page starts at the top.
+    val scrollState = remember(viewingPageIndex) { ScrollState(0) }
+    val isPlayingState = rememberUpdatedState(playbackState.isPlaying)
+    val onScrolledAwayState = rememberUpdatedState(onUserScrolledAway)
+    // A finger-driven scroll while narrating means "let me look around": stop auto-following.
+    // (Auto-scrolls are programmatic, so they don't arrive here as UserInput.)
+    val userScrollWatcher = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f && isPlayingState.value) {
+                    onScrolledAwayState.value()
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    val autoScroll = followPlayback && playbackState.isPlaying
+
+    // After scrolling away, resume following once the reader has left the screen alone for
+    // IDLE_RETURN_MS. Any touch anywhere on the reader restarts the countdown; the
+    // "Back to narration" button returns immediately.
+    var lastTouchMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(followPlayback, playbackState.isPlaying, lastTouchMs, viewingPageIndex) {
+        if (!followPlayback && playbackState.isPlaying) {
+            delay(IDLE_RETURN_MS)
+            onReturnToNarration()
+        }
+    }
     val fontFamily = fontFamilyFor(preferences.font)
     val page = book.pages.getOrNull(viewingPageIndex) ?: book.pages.first()
     val isBookmarked = bookmarks.any { it.pageIndex == viewingPageIndex }
@@ -156,6 +215,15 @@ fun ReaderScreen(
     var dragAccumulated by remember { mutableFloatStateOf(0f) }
 
     Scaffold(
+        modifier = Modifier.pointerInput(Unit) {
+            // Observe (never consume) every touch on the reader, bottom bar included.
+            awaitPointerEventScope {
+                while (true) {
+                    awaitPointerEvent(PointerEventPass.Initial)
+                    lastTouchMs = System.currentTimeMillis()
+                }
+            }
+        },
         containerColor = colors.background,
         topBar = {
             TopAppBar(
@@ -226,6 +294,34 @@ fun ReaderScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .background(colors.background)
+                .nestedScroll(userScrollWatcher)
+                .pointerInput(Unit) {
+                    // Runs in the Initial pass so a two-finger pinch is taken before the page's
+                    // scrolling, swiping and sentence taps see it; one-finger input passes through.
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        var startSp: Float? = null
+                        var zoom = 1f
+                        do {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.changes.count { it.pressed } >= 2) {
+                                if (startSp == null) startSp = pinchFontSp ?: savedFontSp.value
+                                zoom *= event.calculateZoom()
+                                pinchFontSp = (startSp * zoom).coerceIn(MIN_FONT_SP, MAX_FONT_SP)
+                                event.changes.forEach { it.consume() }
+                            } else if (startSp != null) {
+                                // One finger left after a pinch: swallow it so it doesn't scroll or tap.
+                                event.changes.forEach { it.consume() }
+                            }
+                        } while (event.changes.any { it.pressed })
+                        val finalSp = pinchFontSp
+                        if (startSp != null && finalSp != null) {
+                            val rounded = finalSp.roundToInt().toFloat()
+                            pinchFontSp = rounded
+                            onFontSizeChangeState.value(rounded)
+                        }
+                    }
+                }
                 .pointerInput(viewingPageIndex, book.totalPages) {
                     detectHorizontalDragGestures(
                         onDragStart = { dragAccumulated = 0f },
@@ -244,7 +340,7 @@ fun ReaderScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
                     .padding(horizontal = 22.dp, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
@@ -295,7 +391,8 @@ fun ReaderScreen(
                         paragraph = paragraph,
                         activeSentenceIndex = playbackState.currentSentenceIndex,
                         isPlaying = playbackState.isPlaying,
-                        preferences = preferences,
+                        autoScroll = autoScroll,
+                        preferences = textPrefs,
                         colors = colors,
                         fontFamily = fontFamily,
                         onTapSentence = onTapSentence
@@ -303,6 +400,22 @@ fun ReaderScreen(
                 }
 
                 Spacer(modifier = Modifier.height(24.dp))
+            }
+
+            if (playbackState.isPlaying && !followPlayback) {
+                ExtendedFloatingActionButton(
+                    onClick = onReturnToNarration,
+                    icon = { Icon(Icons.Default.GraphicEq, contentDescription = null) },
+                    text = {
+                        Text(
+                            if (playbackState.currentPageIndex == viewingPageIndex) "Back to narration"
+                            else "Back to narration · page ${playbackState.currentPageIndex + 1}"
+                        )
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 16.dp)
+                )
             }
         }
     }
@@ -320,11 +433,13 @@ fun ReaderScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ParagraphBlock(
     paragraph: Paragraph,
     activeSentenceIndex: Int,
     isPlaying: Boolean,
+    autoScroll: Boolean,
     preferences: ReaderPreferences,
     colors: ThemeColors,
     fontFamily: FontFamily,
@@ -362,6 +477,30 @@ private fun ParagraphBlock(
     }
 
     var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val bringIntoView = remember { BringIntoViewRequester() }
+    val contextPx = with(LocalDensity.current) { 64.dp.toPx() }
+    val containsActive = paragraph.sentences.any { it.index == activeSentenceIndex }
+
+    // Keep the sentence being read on screen: scrolls only if it isn't already fully visible,
+    // leaving a little room below it.
+    LaunchedEffect(activeSentenceIndex, autoScroll, layoutResult) {
+        if (!autoScroll || !containsActive) return@LaunchedEffect
+        val layout = layoutResult ?: return@LaunchedEffect
+        var start = 0
+        var end = 0
+        for ((i, sentence) in paragraph.sentences.withIndex()) {
+            end = start + sentence.text.length
+            if (sentence.index == activeSentenceIndex) break
+            start = end + if (i < paragraph.sentences.lastIndex) 1 else 0
+        }
+        val textLen = layout.layoutInput.text.length
+        if (textLen == 0) return@LaunchedEffect
+        val top = layout.getLineTop(layout.getLineForOffset(start.coerceIn(0, textLen - 1)))
+        val bottom = layout.getLineBottom(layout.getLineForOffset((end - 1).coerceIn(0, textLen - 1)))
+        runCatching {
+            bringIntoView.bringIntoView(Rect(0f, top, layout.size.width.toFloat(), bottom + contextPx))
+        }
+    }
 
     Text(
         text = annotated,
@@ -372,6 +511,7 @@ private fun ParagraphBlock(
         onTextLayout = { layoutResult = it },
         modifier = Modifier
             .fillMaxWidth()
+            .bringIntoViewRequester(bringIntoView)
             .pointerInput(annotated) {
                 detectTapGestures(
                     onTap = { offset ->
@@ -417,7 +557,7 @@ private fun ReaderBottomBar(
         TtsEngineType.KOKORO_AI -> KokoroVoices.findBySpeakerId(preferences.kokoroSpeakerId).name
         TtsEngineType.SUPERTONIC_AI -> SupertonicVoices.findBySpeakerId(preferences.supertonicSpeakerId).code
         TtsEngineType.PHONON_31M, TtsEngineType.PHONON_40M -> PhononVoices.findByCode(preferences.phononVoiceCode).name
-        TtsEngineType.CHATTERBOX_NANO -> com.voicebook.reader.tts.ChatterboxVoices.findByCode(preferences.chatterboxVoiceCode).name
+        TtsEngineType.CHATTERBOX_NANO -> com.voicebook.reader.tts.ChatterboxVoices.nameFor(preferences.chatterboxVoiceCode)
         TtsEngineType.SYSTEM_TTS -> "System"
     }
 
@@ -577,3 +717,7 @@ private fun GoToPageDialog(
         }
     )
 }
+
+private const val MIN_FONT_SP = 10f // same range as the Text Size slider
+private const val MAX_FONT_SP = 30f
+private const val IDLE_RETURN_MS = 10_000L

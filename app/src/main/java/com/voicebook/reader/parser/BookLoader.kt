@@ -20,12 +20,19 @@ object BookLoader {
             ?: throw IllegalStateException("Unable to open selected file.")
 
         val isZip = bytes.size >= 2 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
-        val isEpub = isZip || mimeType.contains("epub") || displayName.endsWith(".epub", ignoreCase = true)
+        val isDocx = isZip && (
+            displayName.endsWith(".docx", ignoreCase = true) ||
+                mimeType.contains("wordprocessingml") ||
+                DocxParser.isDocx(bytes)
+            )
+        val isEpub = !isDocx && (isZip || mimeType.contains("epub") || displayName.endsWith(".epub", ignoreCase = true))
 
         val bookId = sha256(uri.toString())
         val fallbackTitle = displayName.substringBeforeLast('.').ifBlank { "Untitled Book" }
 
-        if (isEpub) {
+        if (isDocx) {
+            DocxParser.parse(bookId, fallbackTitle, bytes)
+        } else if (isEpub) {
             EpubParser.parse(bookId, fallbackTitle, ByteArrayInputStream(bytes))
         } else {
             val rawText = decodeTextBytes(bytes)

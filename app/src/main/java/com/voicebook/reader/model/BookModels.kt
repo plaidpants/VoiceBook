@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 
 enum class BookFormat {
     EPUB,
+    DOCX,
     TXT
 }
 
@@ -105,6 +106,8 @@ data class ReaderPreferences(
     val supertonicSpeakerId: Int = 0,
     val phononVoiceCode: String = "default",
     val chatterboxVoiceCode: String = "default",
+    /** SAF tree URI of a folder of voice samples for Chatterbox voice cloning. */
+    val chatterboxVoiceFolderUri: String? = null,
     val systemVoiceName: String? = null,
     val speechSpeed: Float = 1.0f,
     val volume: Float = 1.0f,
