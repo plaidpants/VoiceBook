@@ -32,6 +32,24 @@ enum class ExtraModel(
     POCKET("Pocket TTS (int8)", "sherpa-onnx-pocket-tts-int8-2026-01-26", 98, "CC BY 4.0");
 
     val url get() = customUrl ?: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$archive.tar.bz2"
+
+    /** Where the download comes from, e.g. "github.com/plaidpants/VoiceBook". */
+    val source: String get() = Regex("https://(github\\.com/[^/]+/[^/]+)/").find(url)?.groupValues?.get(1) ?: url.substringAfter("//").substringBefore("/")
+
+    /** "fp32" / "int8" when the archive name says, else null. */
+    val precision: String? get() = when { "fp32" in archive -> "fp32"; "int8" in archive -> "int8"; else -> null }
+
+    companion object {
+        /** The precision of an installed model, from its .onnx file names ("fp32", "int8" or null). */
+        fun installedPrecision(dir: File): String? {
+            val names = dir.listFiles()?.map { it.name }.orEmpty().filter { it.endsWith(".onnx") }
+            return when {
+                names.any { "int8" in it } -> "int8"
+                names.any { "fp32" in it } -> "fp32"
+                else -> null
+            }
+        }
+    }
 }
 
 sealed interface ExtraInstallState {
@@ -71,7 +89,7 @@ class ExtraModelManager(private val context: Context, val model: ExtraModel) {
     suspend fun downloadAndInstall() = withContext(Dispatchers.IO) {
         val temp = File(context.cacheDir, "${model.archive}.tar.bz2")
         try {
-            _state.value = ExtraInstallState.Downloading(0.02f, "Connecting to GitHub Releases...")
+            _state.value = ExtraInstallState.Downloading(0.02f, "Connecting to ${model.source}...")
             val connection = (URL(model.url).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = 20_000
@@ -91,7 +109,7 @@ class ExtraModelManager(private val context: Context, val model: ExtraModel) {
                         done += read
                         _state.value = ExtraInstallState.Downloading(
                             (done.toFloat() / total).coerceIn(0f, 1f) * 0.8f,
-                            "Downloading ${model.title}: ${done / (1024 * 1024)}MB / ${total / (1024 * 1024)}MB"
+                            "Downloading ${model.title}${model.precision?.let { " ($it)" } ?: ""} from ${model.source}: ${done / (1024 * 1024)}MB / ${total / (1024 * 1024)}MB"
                         )
                     }
                 }

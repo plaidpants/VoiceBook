@@ -1704,7 +1704,17 @@ private fun ExtraEngineCard(
             Spacer(modifier = Modifier.height(8.dp))
             when (val st = states[model] ?: ExtraInstallState.NotInstalled) {
                 is ExtraInstallState.Installed -> {
-                    Text("Installed · ${model.license}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val precision = remember(st.dir) { ExtraModel.installedPrecision(st.dir) }
+                    Text(
+                        "Installed" + (precision?.let { " ($it)" } ?: "") + " · ${model.license}",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (model.precision == "fp32" && precision == "int8") {
+                        Text(
+                            "This is the older int8 version. Remove it and download again for the better-sounding fp32 one from ${model.source}.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error
+                        )
+                    }
                     Row {
                         TextButton(onClick = { onDelete(model) }) {
                             Icon(Icons.Default.DeleteOutline, contentDescription = null)
@@ -1731,8 +1741,12 @@ private fun ExtraEngineCard(
                     Button(onClick = { onDownload(model) }, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Default.CloudDownload, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Download ${model.title} (~${model.approxMb} MB)")
+                        Text("Download ${model.title}${model.precision?.let { " $it" } ?: ""} (~${model.approxMb} MB)")
                     }
+                    Text(
+                        "From ${model.source}",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     TextButton(onClick = { onImport(model) }) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null)
                         Spacer(modifier = Modifier.width(6.dp))
