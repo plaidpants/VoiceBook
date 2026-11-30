@@ -1,6 +1,11 @@
 package com.voicebook.reader.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -10,8 +15,6 @@ import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberUpdatedState
@@ -21,6 +24,9 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -169,7 +175,9 @@ fun ReaderScreen(
     followPlayback: Boolean = true,
     onUserScrolledAway: () -> Unit = {},
     onReturnToNarration: () -> Unit = {},
-    onFontSizeChange: (Float) -> Unit = {}
+    onFontSizeChange: (Float) -> Unit = {},
+    /** Detected ambience / room for the page on screen (see ReaderViewModel.pageSceneLabel). */
+    pageScene: String? = null
 ) {
     // Pinch-to-zoom text size: previewed live while pinching, saved when the fingers lift.
     var pinchFontSp by remember { mutableStateOf<Float?>(null) }
@@ -180,7 +188,10 @@ fun ReaderScreen(
 
     val colors = themeColorsFor(preferences.theme)
     // Each page starts at the top.
-    val scrollState = remember(viewingPageIndex) { ScrollState(0) }
+    // One scroll position per page (the outgoing page keeps its own while it slides away);
+    // a page always opens at the top.
+    val scrollStates = remember(book) { mutableMapOf<Int, ScrollState>() }
+    val scrollState = remember(viewingPageIndex) { ScrollState(0).also { scrollStates[viewingPageIndex] = it } }
     val isPlayingState = rememberUpdatedState(playbackState.isPlaying)
     val onScrolledAwayState = rememberUpdatedState(onUserScrolledAway)
     // A finger-driven scroll while narrating means "let me look around": stop auto-following.
@@ -196,6 +207,22 @@ fun ReaderScreen(
         }
     }
     val autoScroll = followPlayback && playbackState.isPlaying
+
+    // Where the sentence being read sits inside the scrolling column (px), reported by its paragraph.
+    var activeBounds by remember(viewingPageIndex) { mutableStateOf<Pair<Float, Float>?>(null) }
+    LaunchedEffect(activeBounds, autoScroll, scrollState.viewportSize) {
+        val (top, bottom) = activeBounds ?: return@LaunchedEffect
+        if (!autoScroll) return@LaunchedEffect
+        val viewport = scrollState.viewportSize
+        if (viewport <= 0) return@LaunchedEffect
+        val visibleTop = scrollState.value
+        val visibleBottom = visibleTop + viewport
+        val margin = viewport * 0.15f
+        // Off screen (or about to run off the bottom): bring it to ~a quarter of the way down.
+        if (top < visibleTop || bottom > visibleBottom - margin) {
+            scrollState.animateScrollTo((top - viewport * 0.25f).toInt().coerceIn(0, scrollState.maxValue))
+        }
+    }
 
     // After scrolling away, resume following once the reader has left the screen alone for
     // IDLE_RETURN_MS. Any touch anywhere on the reader restarts the countdown; the
@@ -285,7 +312,8 @@ fun ReaderScreen(
                 onOpenGoToPageDialog = { showGoToPageDialog = true },
                 onTogglePlayPause = onTogglePlayPause,
                 onStepSentence = onStepSentence,
-                onOpenVoiceSettings = onOpenVoiceSettings
+                onOpenVoiceSettings = onOpenVoiceSettings,
+                pageScene = pageScene
             )
         }
     ) { padding ->
@@ -337,79 +365,94 @@ fun ReaderScreen(
                     )
                 }
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(scrollState)
-                    .padding(horizontal = 22.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                if (modelInstallState is ModelInstallState.Downloading) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
+            // Page turns slide: forward pages come in from the right, backward from the left.
+            AnimatedContent(
+                targetState = viewingPageIndex,
+                transitionSpec = {
+                    val forward = targetState > initialState
+                    (slideInHorizontally(tween(PAGE_SLIDE_MS)) { w -> if (forward) w else -w })
+                        .togetherWith(slideOutHorizontally(tween(PAGE_SLIDE_MS)) { w -> if (forward) -w else w })
+                },
+                label = "pageTurn"
+            ) { shownPage ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollStates[shownPage] ?: scrollState)
+                        .padding(horizontal = 22.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    if (modelInstallState is ModelInstallState.Downloading) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = "Please wait: ${modelInstallState.statusText}",
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                androidx.compose.material3.LinearProgressIndicator(
+                                    progress = { modelInstallState.progress },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+
+                    if (playbackState.errorMessage != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                             Text(
-                                text = "Please wait: ${modelInstallState.statusText}",
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            androidx.compose.material3.LinearProgressIndicator(
-                                progress = { modelInstallState.progress },
-                                modifier = Modifier.fillMaxWidth()
+                                text = playbackState.errorMessage,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(12.dp)
                             )
                         }
                     }
-                }
 
-                if (playbackState.errorMessage != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = playbackState.errorMessage,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(12.dp)
+                    Text(
+                        text = "Tap any sentence to select • Long-press to read from there",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.mutedText
+                    )
+
+                    for (paragraph in (book.pages.getOrNull(shownPage) ?: page).paragraphs) {
+                        ParagraphBlock(
+                            paragraph = paragraph,
+                            activeSentenceIndex = playbackState.currentSentenceIndex,
+                            isPlaying = playbackState.isPlaying,
+                            autoScroll = autoScroll,
+                            onActiveBounds = { top, bottom -> if (shownPage == viewingPageIndex) activeBounds = top to bottom },
+                            preferences = textPrefs,
+                            colors = colors,
+                            fontFamily = fontFamily,
+                            onTapSentence = onTapSentence
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(24.dp))
                 }
-
-                Text(
-                    text = "Tap any sentence to select • Long-press to read from there",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.mutedText
-                )
-
-                for (paragraph in page.paragraphs) {
-                    ParagraphBlock(
-                        paragraph = paragraph,
-                        activeSentenceIndex = playbackState.currentSentenceIndex,
-                        isPlaying = playbackState.isPlaying,
-                        autoScroll = autoScroll,
-                        preferences = textPrefs,
-                        colors = colors,
-                        fontFamily = fontFamily,
-                        onTapSentence = onTapSentence
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(24.dp))
             }
 
-            if (playbackState.isPlaying && !followPlayback) {
+            val awayFromReading = !followPlayback &&
+                (playbackState.isPlaying || viewingPageIndex != playbackState.currentPageIndex)
+            if (awayFromReading) {
                 ExtendedFloatingActionButton(
                     onClick = onReturnToNarration,
                     icon = { Icon(Icons.Default.GraphicEq, contentDescription = null) },
                     text = {
+                        val label = if (playbackState.isPlaying) "Back to narration" else "Back to reading position"
                         Text(
-                            if (playbackState.currentPageIndex == viewingPageIndex) "Back to narration"
-                            else "Back to narration · page ${playbackState.currentPageIndex + 1}"
+                            if (playbackState.currentPageIndex == viewingPageIndex) label
+                            else "$label · page ${playbackState.currentPageIndex + 1}"
                         )
                     },
                     modifier = Modifier
@@ -440,6 +483,7 @@ private fun ParagraphBlock(
     activeSentenceIndex: Int,
     isPlaying: Boolean,
     autoScroll: Boolean,
+    onActiveBounds: (top: Float, bottom: Float) -> Unit,
     preferences: ReaderPreferences,
     colors: ThemeColors,
     fontFamily: FontFamily,
@@ -477,15 +521,15 @@ private fun ParagraphBlock(
     }
 
     var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
-    val bringIntoView = remember { BringIntoViewRequester() }
-    val contextPx = with(LocalDensity.current) { 64.dp.toPx() }
+    var paragraphTop by remember { mutableStateOf<Float?>(null) }
     val containsActive = paragraph.sentences.any { it.index == activeSentenceIndex }
 
-    // Keep the sentence being read on screen: scrolls only if it isn't already fully visible,
-    // leaving a little room below it.
-    LaunchedEffect(activeSentenceIndex, autoScroll, layoutResult) {
-        if (!autoScroll || !containsActive) return@LaunchedEffect
+    // Report the active sentence's top/bottom (in the page column's coordinates) so the screen
+    // can scroll to it. Re-reported when the sentence, the layout or the paragraph position changes.
+    LaunchedEffect(activeSentenceIndex, layoutResult, paragraphTop) {
+        if (!containsActive) return@LaunchedEffect
         val layout = layoutResult ?: return@LaunchedEffect
+        val y0 = paragraphTop ?: return@LaunchedEffect
         var start = 0
         var end = 0
         for ((i, sentence) in paragraph.sentences.withIndex()) {
@@ -497,9 +541,7 @@ private fun ParagraphBlock(
         if (textLen == 0) return@LaunchedEffect
         val top = layout.getLineTop(layout.getLineForOffset(start.coerceIn(0, textLen - 1)))
         val bottom = layout.getLineBottom(layout.getLineForOffset((end - 1).coerceIn(0, textLen - 1)))
-        runCatching {
-            bringIntoView.bringIntoView(Rect(0f, top, layout.size.width.toFloat(), bottom + contextPx))
-        }
+        onActiveBounds(y0 + top, y0 + bottom)
     }
 
     Text(
@@ -511,7 +553,7 @@ private fun ParagraphBlock(
         onTextLayout = { layoutResult = it },
         modifier = Modifier
             .fillMaxWidth()
-            .bringIntoViewRequester(bringIntoView)
+            .onGloballyPositioned { paragraphTop = it.positionInParent().y }
             .pointerInput(annotated) {
                 detectTapGestures(
                     onTap = { offset ->
@@ -551,13 +593,17 @@ private fun ReaderBottomBar(
     onOpenGoToPageDialog: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onStepSentence: (Int) -> Unit,
-    onOpenVoiceSettings: () -> Unit
+    onOpenVoiceSettings: () -> Unit,
+    pageScene: String? = null
 ) {
     val voiceLabel = when (preferences.engineType) {
         TtsEngineType.KOKORO_AI -> KokoroVoices.findBySpeakerId(preferences.kokoroSpeakerId).name
         TtsEngineType.SUPERTONIC_AI -> SupertonicVoices.findBySpeakerId(preferences.supertonicSpeakerId).code
         TtsEngineType.PHONON_31M, TtsEngineType.PHONON_40M -> PhononVoices.findByCode(preferences.phononVoiceCode).name
         TtsEngineType.CHATTERBOX_NANO -> com.voicebook.reader.tts.ChatterboxVoices.nameFor(preferences.chatterboxVoiceCode)
+        TtsEngineType.KITTEN_TTS -> com.voicebook.reader.tts.KittenVoices.find(preferences.kittenSpeakerId).name
+        TtsEngineType.PIPER_LIBRITTS -> com.voicebook.reader.tts.PiperVoices.find(preferences.piperSpeakerId).name
+        TtsEngineType.POCKET_TTS -> com.voicebook.reader.tts.ChatterboxVoices.nameFor(preferences.pocketVoiceCode)
         TtsEngineType.SYSTEM_TTS -> "System"
     }
 
@@ -570,6 +616,46 @@ private fun ReaderBottomBar(
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 8.dp)
         ) {
+            // Progress through the current chapter, sentence by sentence (the page slider below
+            // spans the whole book, so it barely moves while listening).
+            // Measured exactly like the notification's bar (characters through the chapter), so the
+            // two always agree. This follows the VOICE; the slider below follows the displayed page.
+            val charPrefix = remember(book) {
+                LongArray(book.totalSentences + 1).also { pfx ->
+                    for (i in book.allSentences.indices) pfx[i + 1] = pfx[i] + book.allSentences[i].text.length + 1
+                }
+            }
+            val position = playbackState.currentSentenceIndex.coerceIn(0, (book.totalSentences - 1).coerceAtLeast(0))
+            val chapterIdx = book.allSentences.getOrNull(position)?.chapterIndex ?: 0
+            val chapterStart = book.chapters.getOrNull(chapterIdx)?.startSentenceIndex ?: 0
+            val chapterEnd = (book.chapters.getOrNull(chapterIdx + 1)?.startSentenceIndex ?: book.totalSentences)
+                .coerceAtLeast(chapterStart + 1)
+            val chapterChars = (charPrefix[chapterEnd] - charPrefix[chapterStart]).coerceAtLeast(1L)
+            val chapterFraction = ((charPrefix[position] - charPrefix[chapterStart]).toFloat() / chapterChars).coerceIn(0f, 1f)
+            val bookPercent = (charPrefix[position] * 100 / charPrefix[book.totalSentences].coerceAtLeast(1L)).toInt()
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = book.chapters.getOrNull(chapterIdx)?.title ?: "Chapter ${chapterIdx + 1}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${(chapterFraction * 100).toInt()}% of chapter · $bookPercent% of book",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.mutedText
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            LinearProgressIndicator(
+                progress = { chapterFraction },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp)
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -613,6 +699,17 @@ private fun ReaderBottomBar(
                         fontWeight = FontWeight.SemiBold
                     )
                 }
+            }
+            // What this page sounds like: follows the slider and page turns, not the narration.
+            pageScene?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().padding(start = 42.dp, end = 6.dp, bottom = 2.dp)
+                )
             }
 
             Row(
@@ -721,3 +818,4 @@ private fun GoToPageDialog(
 private const val MIN_FONT_SP = 10f // same range as the Text Size slider
 private const val MAX_FONT_SP = 30f
 private const val IDLE_RETURN_MS = 10_000L
+private const val PAGE_SLIDE_MS = 250

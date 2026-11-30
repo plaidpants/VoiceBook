@@ -57,6 +57,39 @@ class SupertonicModelManager(private val context: Context) {
         }.getOrDefault(SupertonicInstallState.NotInstalled)
     }
 
+    /**
+     * The shipped voice file plus blended voices (every same-gender pair averaged), written once next
+     * to the model. Layout of voice.bin: int64 header [n, 50, 256, n, 8, 16], then n style_ttl
+     * tensors, then n style_dp tensors (float32). Falls back to the shipped file if anything is off.
+     */
+    fun mixedVoiceStylePath(files: SupertonicModelFiles): String = runCatching {
+        val src = File(files.voiceStylePath)
+        val dst = File(src.parentFile, "voice_mixed_v1.bin")
+        if (dst.exists() && dst.lastModified() >= src.lastModified()) return@runCatching dst.absolutePath
+        val bytes = src.readBytes()
+        val bb = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val h = LongArray(6) { bb.getLong() }
+        val n = h[0].toInt(); val a = h[1].toInt(); val c = h[2].toInt(); val d = h[4].toInt(); val e = h[5].toInt()
+        require(h[3].toInt() == n && n >= SupertonicVoices.BASE_COUNT) { "unexpected voice file" }
+        require(bytes.size.toLong() == 48L + 4L * n * (a * c + d * e)) { "unexpected voice file size" }
+        val fb = bb.asFloatBuffer()
+        val ttl = Array(n) { FloatArray(a * c).also { fb.get(it) } }
+        val dp = Array(n) { FloatArray(d * e).also { fb.get(it) } }
+        val pairs = SupertonicVoices.blendPairs
+        fun mix(x: FloatArray, y: FloatArray) = FloatArray(x.size) { (x[it] + y[it]) * 0.5f }
+        val allTtl = ttl.toList() + pairs.map { (i, j) -> mix(ttl[i], ttl[j]) }
+        val allDp = dp.toList() + pairs.map { (i, j) -> mix(dp[i], dp[j]) }
+        val total = allTtl.size
+        val out = java.nio.ByteBuffer.allocate(48 + 4 * total * (a * c + d * e)).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        longArrayOf(total.toLong(), a.toLong(), c.toLong(), total.toLong(), d.toLong(), e.toLong()).forEach { out.putLong(it) }
+        allTtl.forEach { arr -> arr.forEach { out.putFloat(it) } }
+        allDp.forEach { arr -> arr.forEach { out.putFloat(it) } }
+        val tmp = File(dst.parentFile, dst.name + ".tmp")
+        tmp.writeBytes(out.array())
+        if (!tmp.renameTo(dst)) { dst.delete(); tmp.renameTo(dst) }
+        dst.absolutePath
+    }.getOrDefault(files.voiceStylePath)
+
     fun findInstalledModelFiles(): SupertonicModelFiles? {
         if (!modelRoot.exists()) return null
         return runCatching {

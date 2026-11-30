@@ -22,6 +22,14 @@ android {
         }
     }
 
+    // Native code: llama.cpp for the AI scene reader (downloaded at a pinned version by CMake).
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -39,6 +47,9 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+        // LiteRT 2.3's Kotlin API was built with a newer Kotlin; we only use its Java Interpreter
+        // classes, so skip the metadata version check rather than upgrade the whole toolchain.
+        freeCompilerArgs += listOf("-Xskip-metadata-version-check")
     }
 
     buildFeatures {
@@ -50,7 +61,7 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            pickFirsts += listOf("**/libonnxruntime.so")
+            pickFirsts += listOf("**/libonnxruntime.so", "**/libc++_shared.so")
         }
     }
 }
@@ -60,6 +71,8 @@ dependencies {
     // JNA, for Gradium's Phonon runtime (libptts_ffi.so in src/main/jniLibs) used by Phonon 40m.
     implementation("net.java.dev.jna:jna:5.17.0@aar")
     implementation(files("libs/sherpa-onnx-static-link-onnxruntime-1.13.8.aar"))
+    // LiteRT (TensorFlow Lite) for Stable Audio Open Small's ready-made phone models.
+    implementation("com.google.ai.edge.litert:litert:2.3.0")
 
     implementation(platform("androidx.compose:compose-bom:2025.02.00"))
     implementation("androidx.compose.ui:ui")

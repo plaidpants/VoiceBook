@@ -34,3 +34,4 @@ signing.properties
 
 # Local scratch
 _backup_before_claude/
+_amb_harness/

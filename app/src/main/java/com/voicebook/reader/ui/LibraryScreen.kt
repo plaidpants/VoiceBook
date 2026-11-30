@@ -113,6 +113,9 @@ fun LibraryScreen(
                                     is ChatterboxInstallState.Downloading -> "Installing Chatterbox..."
                                     else -> "Setup Chatterbox Nano"
                                 }
+                                TtsEngineType.KITTEN_TTS -> "KittenTTS"
+                                TtsEngineType.PIPER_LIBRITTS -> "Piper LibriTTS"
+                                TtsEngineType.POCKET_TTS -> "Pocket TTS"
                                 TtsEngineType.SYSTEM_TTS -> "System TTS"
                             }
                             Text(chipText)

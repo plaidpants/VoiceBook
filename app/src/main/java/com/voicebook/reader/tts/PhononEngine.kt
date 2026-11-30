@@ -69,6 +69,9 @@ class PhononEngine(private val files: PhononModelFiles) {
     private var cachedVoicePath: String? = null
     private var cachedVoiceFrames: FloatArray? = null
     private var cachedVoiceFrameCount: Int = 0
+    private val voiceCache = object : LinkedHashMap<String, Pair<FloatArray, Int>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<FloatArray, Int>>?) = size > 10
+    }
 
     init {
         val opts = OrtSession.SessionOptions().apply {
@@ -107,6 +110,11 @@ class PhononEngine(private val files: PhononModelFiles) {
         val path = voiceFile.absolutePath
         val cached = cachedVoiceFrames
         if (cached != null && cachedVoicePath == path) return cached to cachedVoiceFrameCount
+        // character voices switch back and forth: keep the last few voices ready
+        voiceCache[path]?.let { (frames, count) ->
+            cachedVoiceFrames = frames; cachedVoiceFrameCount = count; cachedVoicePath = path
+            return frames to count
+        }
 
         val bytes = voiceFile.readBytes()
         val fb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
@@ -124,6 +132,7 @@ class PhononEngine(private val files: PhononModelFiles) {
         cachedVoiceFrames = transposed
         cachedVoiceFrameCount = frames
         cachedVoicePath = path
+        voiceCache[path] = transposed to frames
         return transposed to frames
     }
 

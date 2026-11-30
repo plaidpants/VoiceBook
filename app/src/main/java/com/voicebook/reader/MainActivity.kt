@@ -66,6 +66,25 @@ private fun VoiceBookApp(
     val phonon40mInstallState by viewModel.phonon40mInstallState.collectAsState()
     val customVoices by viewModel.customVoices.collectAsState()
     val followPlayback by viewModel.followPlaybackPage.collectAsState()
+    val cast by viewModel.cast.collectAsState()
+    val systemCast by viewModel.systemCast.collectAsState()
+    val engineCast by viewModel.engineCast.collectAsState()
+    val extraInstallStates by viewModel.extraInstallStates.collectAsState()
+    val pageSceneLabel by viewModel.pageSceneLabel.collectAsState()
+    val stableAudioState by viewModel.stableAudioState.collectAsState()
+    val aiStatus by viewModel.aiStatus.collectAsState()
+    val aiBookInfo by viewModel.aiBookInfo.collectAsState()
+    val savedHfToken by viewModel.savedHfToken.collectAsState()
+    val sceneModelState by viewModel.sceneModelState.collectAsState()
+    val sceneReaderStatus by viewModel.sceneReaderStatus.collectAsState()
+    val currentAmbience by viewModel.currentAmbience.collectAsState()
+    val nowPlayingSound by viewModel.nowPlayingSound.collectAsState()
+    val bookSounds by viewModel.bookSounds.collectAsState()
+    val aiPreview by viewModel.aiPreview.collectAsState()
+    val ambienceSummary by viewModel.ambienceSummary.collectAsState()
+    val ambiencePreview by viewModel.ambiencePreview.collectAsState()
+    val currentSpace by viewModel.currentSpace.collectAsState()
+    val spaceSummary by viewModel.spaceSummary.collectAsState()
     val playbackState by viewModel.playbackState.collectAsState()
     val systemVoices by viewModel.systemVoices.collectAsState()
     val activeBook by viewModel.activeBook.collectAsState()
@@ -120,6 +139,22 @@ private fun VoiceBookApp(
         }
     }
 
+    // Stable Audio Open Small files copied over from a PC (pick all four at once)
+    val importStableAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> if (uris.isNotEmpty()) viewModel.importStableAudio(uris) }
+    val importSceneModelLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) viewModel.importSceneModel(uri) }
+    // Which model an "Import archive" pick is for (KittenTTS nano / mini, Piper, Pocket).
+    var pendingExtraImport by remember { mutableStateOf<com.voicebook.reader.tts.ExtraModel?>(null) }
+    val importExtraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val model = pendingExtraImport
+        pendingExtraImport = null
+        if (uri != null && model != null) viewModel.importExtraModel(model, uri)
+    }
     val importSupertonicLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -177,7 +212,8 @@ private fun VoiceBookApp(
             followPlayback = followPlayback,
             onUserScrolledAway = viewModel::stopFollowingPlayback,
             onReturnToNarration = viewModel::returnToNarration,
-            onFontSizeChange = viewModel::setFontSize
+            onFontSizeChange = viewModel::setFontSize,
+            pageScene = pageSceneLabel
         )
 
         if (showDisplaySheet) {
@@ -198,7 +234,7 @@ private fun VoiceBookApp(
                 onDismiss = { showNavSheet = false },
                 onSelectChapter = { chapter ->
                     showNavSheet = false
-                    viewModel.goToPage(chapter.startPage, syncPlaybackCursor = true)
+                    viewModel.goToPage(chapter.startPage, syncPlaybackCursor = false) // browse only; tap a sentence to read from there
                 },
                 onSelectBookmark = { bm ->
                     showNavSheet = false
@@ -221,6 +257,68 @@ private fun VoiceBookApp(
             onDismiss = { showVoiceSheet = false },
             onSelectEngine = viewModel::setEngineType,
             onSelectKokoroVoice = viewModel::setKokoroSpeakerId,
+            cast = cast,
+            onSetCharacterVoices = viewModel::setCharacterVoices,
+            onSetDialogueVoice = viewModel::setDialogueVoice,
+            onSetCastVoice = viewModel::setCastVoice,
+            systemCast = systemCast,
+            onSetSystemDialogueVoice = viewModel::setSystemDialogueVoice,
+            onSetSystemCastVoice = viewModel::setSystemCastVoice,
+            engineCast = engineCast,
+            onSetEngineDialogueVoice = viewModel::setEngineDialogueVoice,
+            onSetEngineCastVoice = viewModel::setEngineCastVoice,
+            extraInstallStates = extraInstallStates,
+            onDownloadExtra = viewModel::downloadExtraModel,
+            onDeleteExtra = viewModel::deleteExtraModel,
+            onImportExtra = { model ->
+                pendingExtraImport = model
+                importExtraLauncher.launch(arrayOf("application/x-bzip2", "application/x-tar", "application/octet-stream", "*/*"))
+            },
+            onSetKittenModel = viewModel::setKittenModel,
+            onSelectKittenVoice = viewModel::setKittenSpeakerId,
+            onSelectPiperVoice = viewModel::setPiperSpeakerId,
+            onSelectPocketVoice = viewModel::setPocketVoiceCode,
+            onPreviewVoice = viewModel::previewVoice,
+            currentAmbience = currentAmbience,
+            nowPlayingSound = nowPlayingSound,
+            ambienceSummary = ambienceSummary,
+            ambiencePreview = ambiencePreview,
+            onSetAmbienceEnabled = viewModel::setAmbienceEnabled,
+            onSetAmbienceVolume = viewModel::setAmbienceVolume,
+            onPreviewAmbience = viewModel::previewAmbience,
+            stableAudioState = stableAudioState,
+            aiStatus = aiStatus,
+            aiBookInfo = aiBookInfo,
+            onSetAiAmbience = viewModel::setAiAmbience,
+            onDownloadStableAudio = viewModel::downloadStableAudio,
+            onImportStableAudio = { importStableAudioLauncher.launch(arrayOf("*/*")) },
+            onDeleteStableAudio = viewModel::deleteStableAudio,
+            onPrepareAiSounds = viewModel::prepareAiSoundsForBook,
+            onCancelAiSounds = viewModel::cancelAiSounds,
+            onClearAiSounds = viewModel::clearAiSounds,
+            savedHfToken = savedHfToken,
+            onForgetHfToken = viewModel::forgetHfToken,
+            bookSounds = bookSounds,
+            aiPreview = aiPreview,
+            onPreviewAiSound = viewModel::previewAiSound,
+            onMakeAiSound = viewModel::makeAiSound,
+            onRemakeAiSound = viewModel::remakeAiSound,
+            smartScenes = com.voicebook.reader.ui.SmartScenesUi(
+                supported = viewModel.sceneReaderSupported,
+                state = sceneModelState,
+                status = sceneReaderStatus,
+                bookId = activeBook?.id,
+                onToggle = viewModel::setSmartScenes,
+                onDownload = viewModel::downloadSceneModel,
+                onImport = { importSceneModelLauncher.launch(arrayOf("*/*")) },
+                onDelete = viewModel::deleteSceneModel,
+                onCancel = viewModel::cancelSmartScenes,
+                onReread = viewModel::rereadSmartScenes
+            ),
+            currentSpace = currentSpace,
+            spaceSummary = spaceSummary,
+            onSetRoomAcoustics = viewModel::setRoomAcoustics,
+            onSetRoomAcousticsStrength = viewModel::setRoomAcousticsStrength,
             onSelectSupertonicVoice = viewModel::setSupertonicSpeakerId,
             onSelectPhononVoice = viewModel::setPhononVoiceCode,
             onSelectChatterboxVoice = viewModel::setChatterboxVoiceCode,
@@ -230,6 +328,8 @@ private fun VoiceBookApp(
             onSelectSystemVoice = viewModel::setSystemVoiceName,
             onSpeedChange = viewModel::setSpeechSpeed,
             onVolumeChange = viewModel::setVolume,
+            onSentencePauseChange = viewModel::setSentencePause,
+            onRecast = viewModel::recast,
             onDownloadKokoro = viewModel::downloadKokoroModel,
             onImportKokoroArchive = {
                 importModelLauncher.launch(arrayOf("application/x-bzip2", "application/octet-stream", "*/*"))

@@ -26,7 +26,7 @@ sealed interface Phonon40mInstallState {
  * catalog voices the app lists (gradium/phonon-voices, shared with Phonon 31m) under voices/.
  *
  * The repo is gated (CC BY-NC 4.0): the user accepts the terms on Hugging Face and supplies a read
- * token, used only for these downloads and not stored.
+ * token, used only for these downloads (once one works, HfToken remembers it on the phone for the next gated model).
  */
 class Phonon40mModelManager(private val context: Context) {
 
