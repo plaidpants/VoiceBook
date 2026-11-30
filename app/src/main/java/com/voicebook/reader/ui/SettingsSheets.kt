@@ -1,5 +1,8 @@
 package com.voicebook.reader.ui
 
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.InputChip
 import android.speech.tts.Voice
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -67,6 +70,7 @@ import kotlin.math.roundToInt
 import com.voicebook.reader.tts.ExtraInstallState
 import com.voicebook.reader.tts.ExtraModel
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Stop
 import com.voicebook.reader.parser.DialogueAnalyzer
 import androidx.compose.material3.Switch
 import androidx.compose.material3.AlertDialog
@@ -140,6 +144,12 @@ fun VoiceSettingsSheet(
     onPreviewAiSound: (String?) -> Unit = {},
     onMakeAiSound: (String) -> Unit = {},
     onRemakeAiSound: (String) -> Unit = {},
+    aiStoreInfo: String? = null,
+    userSounds: List<String> = emptyList(),
+    userSoundError: String? = null,
+    onAddUserSound: () -> Unit = {},
+    onDeleteUserSound: (String) -> Unit = {},
+    onSetAiSoundTakes: (Int) -> Unit = {},
     currentSpace: Space? = null,
     spaceSummary: String? = null,
     onSetRoomAcoustics: (Boolean) -> Unit = {},
@@ -634,6 +644,12 @@ fun VoiceSettingsSheet(
                     preferences = preferences,
                     current = currentAmbience,
                     nowPlaying = nowPlayingSound,
+                    userSounds = userSounds,
+                    userSoundError = userSoundError,
+                    previewingAi = aiPreview,
+                    onPreviewAi = onPreviewAiSound,
+                    onAddUserSound = onAddUserSound,
+                    onDeleteUserSound = onDeleteUserSound,
                     summary = ambienceSummary,
                     preview = ambiencePreview,
                     onToggle = onSetAmbienceEnabled,
@@ -661,7 +677,9 @@ fun VoiceSettingsSheet(
                     previewing = aiPreview,
                     onPreviewSound = onPreviewAiSound,
                     onMakeSound = onMakeAiSound,
-                    onRemakeSound = onRemakeAiSound
+                    onRemakeSound = onRemakeAiSound,
+                    storeInfo = aiStoreInfo,
+                    onSetTakes = onSetAiSoundTakes
                 )
             }
 
@@ -1465,7 +1483,7 @@ private fun RoomAcousticsCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun AmbienceCard(
     preferences: ReaderPreferences,
@@ -1473,6 +1491,12 @@ private fun AmbienceCard(
     summary: String?,
     preview: Ambience?,
     nowPlaying: String? = null,
+    userSounds: List<String> = emptyList(),
+    userSoundError: String? = null,
+    previewingAi: String? = null,
+    onPreviewAi: (String?) -> Unit = {},
+    onAddUserSound: () -> Unit = {},
+    onDeleteUserSound: (String) -> Unit = {},
     onToggle: (Boolean) -> Unit,
     onVolume: (Float) -> Unit,
     onPreview: (Ambience?) -> Unit
@@ -1513,6 +1537,35 @@ private fun AmbienceCard(
                         label = { Text(a.label) }
                     )
                 }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Text("Your own sounds", style = MaterialTheme.typography.labelLarge)
+            Text(
+                "Add a recording from your phone (MP3, M4A, OGG, WAV…; up to a minute is kept and looped). " +
+                    "Choose it for any scene by tapping the sound label under the page slider.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                userSounds.forEach { p ->
+                    val name = p.removePrefix(com.voicebook.reader.tts.AiAmbience.USER_PREFIX)
+                    InputChip(
+                        selected = previewingAi == p,
+                        onClick = { onPreviewAi(p) },
+                        label = { Text("🎵 $name", maxLines = 1) },
+                        trailingIcon = {
+                            Icon(
+                                Icons.Default.Close, contentDescription = "Delete $name",
+                                modifier = Modifier.size(18.dp).clickable { onDeleteUserSound(p) }
+                            )
+                        }
+                    )
+                }
+            }
+            userSoundError?.let { Text("Error: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            TextButton(onClick = onAddUserSound) {
+                Icon(Icons.Default.FolderOpen, contentDescription = null)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Add your own sound…")
             }
         }
     }
@@ -1778,7 +1831,9 @@ private fun AiSoundCard(
     previewing: String? = null,
     onPreviewSound: (String?) -> Unit = {},
     onMakeSound: (String) -> Unit = {},
-    onRemakeSound: (String) -> Unit = {}
+    onRemakeSound: (String) -> Unit = {},
+    storeInfo: String? = null,
+    onSetTakes: (Int) -> Unit = {}
 ) {
     var token by remember(savedToken) { mutableStateOf(savedToken.orEmpty()) }
     val uriHandler = LocalUriHandler.current
@@ -1805,6 +1860,19 @@ private fun AiSoundCard(
                         Text("Turn on background ambience above to hear them.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     }
                     bookInfo?.let { Text(it, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium) }
+                    storeInfo?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("Length of new sounds", style = MaterialTheme.typography.labelLarge)
+                    FlowRowCompat {
+                        listOf(1 to "~8 s", 2 to "~17 s", 3 to "~25 s").forEach { (n, label) ->
+                            FilterChip(selected = preferences.aiSoundTakes == n, onClick = { onSetTakes(n) }, label = { Text(label) })
+                        }
+                    }
+                    Text(
+                        "Longer sounds repeat less often but take that many times longer to make (each take is one ~10 s generation). " +
+                            "Sounds already made keep playing until the longer one is ready.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     if (sounds.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
@@ -1829,7 +1897,7 @@ private fun AiSoundCard(
                                 )
                             }
                         }
-                        sounds.firstOrNull { it.prompt == previewing }?.let { snd ->
+                        sounds.firstOrNull { it.prompt == previewing && !com.voicebook.reader.tts.AiAmbience.isUserSound(it.prompt) }?.let { snd ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text("Playing: ${snd.label}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 1)
                                 TextButton(onClick = { onRemakeSound(snd.prompt) }) { Text("Don't like it? Remake") }
@@ -1941,7 +2009,7 @@ private fun SmartScenesCard(preferences: ReaderPreferences, ui: SmartScenesUi) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Smart scenes (experimental)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "A small language model (Qwen3 4B) reads a few passages from each chapter the word rules left empty, " +
+                        "A small language model (Qwen3 4B) reads a few passages from each part of the book the word rules left empty, " +
                             "names the kind of place (a factory floor, a kitchen, a ship's deck…) and its sounds, and AI background sounds makes a loop for it. " +
                             "Each book is read once, in the background.",
                         style = MaterialTheme.typography.bodySmall
@@ -1967,12 +2035,12 @@ private fun SmartScenesCard(preferences: ReaderPreferences, ui: SmartScenesUi) {
                             if (st.running) {
                                 val frac = if (st.total > 0) st.done.toFloat() / st.total else 0f
                                 Text(
-                                    if (st.total > 0) "Reading chapter ${(st.done + 1).coerceAtMost(st.total)} of ${st.total}" else "Loading the model…",
+                                    if (st.total > 0) "Reading section ${(st.done + 1).coerceAtMost(st.total)} of ${st.total}" else "Loading the model…",
                                     style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium
                                 )
                                 LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
                                 st.secondsPerChapter?.let {
-                                    Text("About ${it.toInt()} s per chapter.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("About ${it.toInt()} s per section.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             } else if (st.finished) {
                                 Text("This book has been read.", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
@@ -2164,6 +2232,73 @@ private fun SystemVoicePickerDialog(
                             Text(v.name, fontWeight = FontWeight.Medium)
                             Text(v.locale.displayName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
+}
+
+/**
+ * Choose the background sound for one scene of the open book (remembered for that book):
+ * automatic, none, one of the built-in sounds, or any AI sound that's been made.
+ */
+@Composable
+fun SoundPickerDialog(
+    picker: ReaderViewModel.SoundPicker,
+    previewKind: Ambience?,
+    previewAi: String?,
+    onPreviewKind: (Ambience?) -> Unit,
+    onPreviewAi: (String?) -> Unit,
+    onChoose: (String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val selected = picker.current
+    @Composable
+    fun Choice(label: String, choice: String?, onPreview: (() -> Unit)? = null, previewing: Boolean = false) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onChoose(choice) }
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(selected = selected == choice, onClick = { onChoose(choice) })
+            Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 2)
+            if (onPreview != null) {
+                IconButton(onClick = onPreview) {
+                    Icon(
+                        if (previewing) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = if (previewing) "Stop" else "Hear it"
+                    )
+                }
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Background sound for this scene") },
+        text = {
+            LazyColumn(modifier = Modifier.heightIn(max = 460.dp)) {
+                item {
+                    Text(picker.where, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "Your choice is remembered for this scene in this book.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+                item { Choice("Automatic (${picker.automatic})", null) }
+                item { Choice("No sound", "none") }
+                item { Text("Built-in sounds", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp)) }
+                items(Ambience.entries) { a ->
+                    Choice(a.label, "kind:${a.name}", onPreview = { onPreviewKind(a) }, previewing = previewKind == a)
+                }
+                if (picker.aiAvailable && picker.aiSounds.isNotEmpty()) {
+                    item { Text("AI sounds you've made", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp)) }
+                    items(picker.aiSounds) { (prompt, label) ->
+                        Choice("✨ $label", "ai:$prompt", onPreview = { onPreviewAi(prompt) }, previewing = previewAi == prompt)
                     }
                 }
             }

@@ -149,6 +149,10 @@ data class ReaderPreferences(
     val aiAmbience: Boolean = true,
     /** Let a small on-phone language model find settings the word rules miss (needs its model). */
     val smartScenes: Boolean = true,
+    /** AI sound length in takes of ~10 s each (1-3): longer loops repeat less often but take longer to make. */
+    val aiSoundTakes: Int = 1,
+    /** Background sounds chosen by hand, per book id: "firstSentence-lastSentence|choice" (see ReaderViewModel.SoundOverride). */
+    val ambienceOverrides: Map<String, List<String>> = emptyMap(),
     /** Reverb on the voice that matches the scene's space (room, hall, church, cave...). */
     val roomAcoustics: Boolean = false,
     /** 0..1, 0.5 = normal. */

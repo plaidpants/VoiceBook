@@ -162,8 +162,31 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private val _aiBookInfo = MutableStateFlow<String?>(null)
     /** e.g. "9 sounds for this book · 3 still to make · 7 MB stored" */
     val aiBookInfo: StateFlow<String?> = _aiBookInfo.asStateFlow()
+    private val _aiStoreInfo = MutableStateFlow<String?>(null)
+    /** e.g. "14 sounds stored · 13 MB, shared by all your books" */
+    val aiStoreInfo: StateFlow<String?> = _aiStoreInfo.asStateFlow()
     private val _ambiencePreview = MutableStateFlow<Ambience?>(null)
     private val _aiPreview = MutableStateFlow<String?>(null)
+    /** A background sound chosen by hand for sentences [range]: "none", "kind:RAIN" or "ai:<prompt>". */
+    data class SoundOverride(val range: IntRange, val choice: String)
+    private val _soundOverrides = MutableStateFlow<List<SoundOverride>>(emptyList())
+    /** The "choose the sound for this scene" dialog, while open. */
+    data class SoundPicker(
+        val range: IntRange,
+        val where: String,                         // e.g. "pages 41–43 · “The rain had not stopped…”"
+        val automatic: String,                     // what the app picked, e.g. "🌧 Rain" or "No sound"
+        val current: String?,                      // the chosen override, or null for automatic
+        val aiSounds: List<Pair<String, String>>,  // (prompt, label) of every AI sound that's made
+        val aiAvailable: Boolean
+    )
+    private val _soundPicker = MutableStateFlow<SoundPicker?>(null)
+    val soundPicker: StateFlow<SoundPicker?> = _soundPicker.asStateFlow()
+    // (declared before init: its collectors start straight away)
+    private val _userSounds = MutableStateFlow<List<String>>(emptyList())
+    /** The user's own sounds ("My sound: <name>"). */
+    val userSounds: StateFlow<List<String>> = _userSounds.asStateFlow()
+    private val _userSoundError = MutableStateFlow<String?>(null)
+    val userSoundError: StateFlow<String?> = _userSoundError.asStateFlow()
     /** The AI sound (by prompt) being auditioned from settings, if any. */
     val aiPreview: StateFlow<String?> = _aiPreview.asStateFlow()
     /** One AI sound the open book uses. [fromReader]: a place the scene reader found. */
@@ -197,8 +220,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
      * while ambience or room acoustics are on; null when there's nothing to show.
      */
     val pageSceneLabel: StateFlow<String?> =
-        combine(_viewingPageIndex, _activeBook, combine(_ambiencePlan, _aiPlan, aiAmbience.version) { a, b, _ -> a to b }, _spacePlan, preferences) { page, book, plans, space, prefs ->
-            val (amb, ai) = plans
+        combine(_viewingPageIndex, _activeBook, combine(_ambiencePlan, _aiPlan, aiAmbience.version, _soundOverrides) { a, b, _, o -> Triple(a, b, o) }, _spacePlan, preferences) { page, book, plans, space, prefs ->
+            val (amb, ai, overrides) = plans
             if (book == null || (!prefs.ambienceEnabled && !prefs.roomAcoustics)) return@combine null
             val indices = book.pages.getOrNull(page)?.paragraphs?.flatMap { p -> p.sentences.map { it.index } }.orEmpty()
             fun <T> runsOf(at: (Int) -> T?): List<T> = indices.mapNotNull(at).fold(ArrayList<T>()) { acc, v ->
@@ -210,16 +233,21 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                 val useAi = prefs.aiAmbience && stableAudioModels.state.value is ExtraInstallState.Installed
                 val ready = HashMap<String, Boolean>()
                 fun labelAt(i: Int): String? {
-                    val kind = amb?.at(i)
-                    val prompt = if (useAi) ai?.promptAt?.getOrNull(i) else null
+                    val ov = overrideAt(overrides, i)
+                    val kind = if (ov != null) resolveChoice(ov).first else amb?.at(i)
+                    val prompt = ai?.promptAt?.getOrNull(i)?.takeIf { useAi || AiAmbience.isUserSound(it) }
                     val made = prompt != null && ready.getOrPut(prompt) { aiAmbience.isReady(prompt) }
+                    val mark = if (ov != null) " ✎" else ""     // ✎ = chosen by hand
                     return when {
-                        kind != null -> ambienceShort(kind) + if (made) " ✨" else ""
-                        prompt != null -> "✨ " + prompt.substringBefore(",") + if (made) "" else " (to make)"
+                        kind != null -> ambienceShort(kind) + (if (made) " ✨" else "") + mark
+                        prompt != null && AiAmbience.isUserSound(prompt) -> "🎵 " + prompt.removePrefix(AiAmbience.USER_PREFIX) + mark
+                        prompt != null -> "✨ " + prompt.substringBefore(",") + (if (made) "" else " (to make)") + mark
+                        ov == "none" -> "🔇 Off ✎"
                         else -> null
                     }
                 }
-                runsOf { labelAt(it) }.takeIf { it.isNotEmpty() }?.let { list -> parts += list.joinToString(" → ") }
+                // nothing detected on this page: still show something to tap, to choose a sound
+                parts += runsOf { labelAt(it) }.takeIf { it.isNotEmpty() }?.joinToString(" → ") ?: "🔇 No sound"
             }
             if (prefs.roomAcoustics && space != null) {
                 runsOf { space.at(it) }.takeIf { it.isNotEmpty() }?.let { list -> parts += list.joinToString(" → ") { spaceShort(it) } }
@@ -361,12 +389,63 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             c.index to (c.startSentenceIndex..end)
         }.filter { !it.second.isEmpty() }
 
-    /** The rules' plan plus the LLM's places for chapters the rules left (mostly) empty. */
+    /**
+     * What the scene reader reads: each chapter, cut into sections of about [SECTION_WORDS] words at
+     * paragraph boundaries (a scene break like "* * *" always starts a new one). Long chapters (or a
+     * text file with no headings at all) get several places instead of one.
+     */
+    private class SceneSection(val index: Int, val range: IntRange, val paragraphs: List<String>)
+
+    private fun sceneSections(book: ParsedBook): List<SceneSection> {
+        val plan = _dialoguePlan.value
+        val out = ArrayList<SceneSection>()
+        for ((_, range) in chapterRanges(book)) {
+            // paragraphs of this chapter: (first sentence, last sentence, narration text, is a scene break)
+            data class P(val first: Int, val last: Int, val text: String, val brk: Boolean)
+            val paras = ArrayList<P>()
+            var start = range.first
+            val sb = StringBuilder()
+            var raw = StringBuilder()
+            for (i in range) {
+                val s = book.allSentences.getOrNull(i) ?: continue
+                sb.append(narrationOf(plan, i, s.text)).append(' ')
+                raw.append(s.text).append(' ')
+                val next = book.allSentences.getOrNull(i + 1)
+                if (i == range.last || next == null || next.paragraphIndex != s.paragraphIndex) {
+                    paras += P(start, i, sb.toString().trim(), com.voicebook.reader.parser.TextChapters.isSceneBreak(raw.toString()))
+                    sb.clear(); raw = StringBuilder(); start = i + 1
+                }
+            }
+            var cur = ArrayList<P>()
+            var words = 0
+            fun flush() {
+                if (cur.isEmpty()) return
+                out += SceneSection(out.size, cur.first().first..cur.last().last, cur.map { it.text }.filter { it.isNotBlank() })
+                cur = ArrayList(); words = 0
+            }
+            for (p in paras) {
+                if (p.brk && words >= SECTION_WORDS / 4) { flush(); continue }
+                cur += p
+                words += p.text.count { it == ' ' } + 1
+                if (words >= SECTION_WORDS) flush()
+            }
+            // a short tail joins the section before it (in the same chapter)
+            if (cur.isNotEmpty() && words < SECTION_WORDS / 4 && out.isNotEmpty() && out.last().range.last + 1 == cur.first().first) {
+                val prev = out.removeAt(out.size - 1)
+                out += SceneSection(prev.index, prev.range.first..cur.last().last, prev.paragraphs + cur.map { it.text }.filter { it.isNotBlank() })
+                cur = ArrayList()
+            }
+            flush()
+        }
+        return out
+    }
+
+    /** The rules' plan plus the LLM's places for sections the rules left (mostly) empty. */
     private fun mergeAiPlan(book: ParsedBook, base: AiPlan, picks: List<SceneReader.Pick>): AiPlan {
         if (picks.isEmpty()) return base
         val at = base.promptAt.copyOf()
         val scenes = base.scenes.toMutableList()
-        val ranges = chapterRanges(book).toMap()
+        val ranges = sceneSections(book).associate { it.index to it.range }
         for (p in SceneReader.limit(picks)) {
             val prompt = p.prompt ?: continue
             val range = ranges[p.chapter] ?: continue
@@ -377,15 +456,24 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         return AiPlan(scenes.sortedBy { it.first }, at)
     }
 
+    private companion object { const val SECTION_WORDS = 3000 }
+
     private fun startSmartScenes() {
         // the merged plan the player uses
         viewModelScope.launch {
-            combine(_ruleAiPlan, _smartPicks, preferences.map { it.smartScenes }.distinctUntilChanged()) { base, picks, on ->
+            combine(_ruleAiPlan, _smartPicks, preferences.map { it.smartScenes }.distinctUntilChanged(), _soundOverrides) { base, picks, on, overrides ->
                 val book = _activeBook.value
                 if (base == null || book == null || book.id != base.first) null
-                else if (!on) base.second
-                else withContext(Dispatchers.Default) { mergeAiPlan(book, base.second, picks) }
+                else withContext(Dispatchers.Default) {
+                    applyOverrides(if (!on) base.second else mergeAiPlan(book, base.second, picks), overrides)
+                }
             }.collect { _aiPlan.value = it }
+        }
+        // the open book's hand-picked sounds
+        viewModelScope.launch {
+            combine(_activeBook, preferences.map { it.ambienceOverrides }.distinctUntilChanged()) { book, all ->
+                book?.let { b -> parseOverrides(all[b.id].orEmpty()) }.orEmpty()
+            }.distinctUntilChanged().collect { _soundOverrides.value = it }
         }
         // run the reader while it's wanted and possible
         viewModelScope.launch {
@@ -413,28 +501,16 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Chapters (narration only, by paragraph) and the ones the word rules already cover well. */
+    /** Sections (narration only, by paragraph) and the ones the word rules already cover well. */
     private fun smartSceneInput(book: ParsedBook): Pair<List<SceneReader.Chapter>, Set<Int>> {
-        val plan = _dialoguePlan.value
         val rules = _ambiencePlan.value
-        val chapters = ArrayList<SceneReader.Chapter>()
         val skip = HashSet<Int>()
-        for ((index, range) in chapterRanges(book)) {
-            val paragraphs = ArrayList<String>()
-            var para = -1
-            val sb = StringBuilder()
-            for (i in range) {
-                val s = book.allSentences.getOrNull(i) ?: continue
-                if (s.paragraphIndex != para && sb.isNotBlank()) { paragraphs += sb.toString().trim(); sb.clear() }
-                para = s.paragraphIndex
-                sb.append(narrationOf(plan, i, s.text)).append(' ')
-            }
-            if (sb.isNotBlank()) paragraphs += sb.toString().trim()
-            chapters += SceneReader.Chapter(index, range.first, range.last, paragraphs)
-            val covered = rules?.perSentence?.let { per -> range.count { it in per.indices && per[it] != null } } ?: 0
-            if (covered * 4 > range.count()) skip += index
+        val sections = sceneSections(book).map { sec ->
+            val covered = rules?.perSentence?.let { per -> sec.range.count { it in per.indices && per[it] != null } } ?: 0
+            if (covered * 4 > sec.range.count()) skip += sec.index
+            SceneReader.Chapter(sec.index, sec.range.first, sec.range.last, sec.paragraphs)
         }
-        return chapters to skip
+        return sections to skip
     }
 
     fun setSmartScenes(enabled: Boolean) {
@@ -478,18 +554,21 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                 .distinctUntilChanged().collect { _currentSpace.value = it }
         }
         // what the scene being read wants: its sound type and, with AI sounds on, its prompt
-        val aiInputs = combine(_aiPlan, aiAmbience.version, stableAudioModels.state, _aiPreview) { plan, version, state, aiPreview ->
-            AiInputs(plan, version, state is ExtraInstallState.Installed, aiPreview)
+        val aiInputs = combine(_aiPlan, aiAmbience.version, stableAudioModels.state, _aiPreview, _soundOverrides) { plan, version, state, aiPreview, overrides ->
+            AiInputs(plan, version, state is ExtraInstallState.Installed, aiPreview, overrides)
         }
         viewModelScope.launch {
             combine(playbackState, preferences, _ambiencePlan, _ambiencePreview, aiInputs) { pb, prefs, plan, preview, ai ->
-                val scene = plan?.at(pb.currentSentenceIndex)
+                val (aiPlan, version, installed, aiPreview, overrides) = ai
+                val ov = overrideAt(overrides, pb.currentSentenceIndex)
+                val scene = if (ov != null) resolveChoice(ov).first else plan?.at(pb.currentSentenceIndex)
                 _currentAmbience.value = scene
                 val audible = preview != null || (prefs.ambienceEnabled && pb.isPlaying)
-                val (aiPlan, version, installed, aiPreview) = ai
                 val gain = ambienceGainFor(prefs.ambienceVolume) * prefs.volume
                 if (aiPreview != null && installed) return@combine AmbienceTarget(null, aiPreview, version, true, gain, preview = true)
-                val prompt = if (preview == null && prefs.aiAmbience && installed) aiPlan?.promptAt?.getOrNull(pb.currentSentenceIndex) else null
+                val planned = aiPlan?.promptAt?.getOrNull(pb.currentSentenceIndex)
+                // the user's own sounds play without the AI model; made sounds need AI sounds on
+                val prompt = if (preview == null && planned != null && (AiAmbience.isUserSound(planned) || prefs.aiAmbience && installed)) planned else null
                 AmbienceTarget(preview ?: scene, prompt, version, audible, gain)
             }.distinctUntilChanged().collect { t ->
                 // a generated loop if this scene's one is ready (read from disk off the main thread)
@@ -528,8 +607,26 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                 _bookSounds.value = if (plan == null) emptyList() else withContext(Dispatchers.IO) {
                     val ruleSet = base?.second?.scenes?.map { it.second }?.toSet().orEmpty()
                     plan.scenes.groupingBy { it.second }.eachCount().map { (prompt, n) ->
-                        BookSound(prompt, prompt.substringBefore(",").trim(), aiAmbience.isReady(prompt), prompt !in ruleSet, n)
+                        val ready = aiAmbience.isReady(prompt)
+                        if (ready) aiAmbience.rememberPrompt(prompt)
+                        BookSound(prompt, prompt.substringBefore(",").trim(), ready, prompt !in ruleSet, n)
                     }.sortedWith(compareBy({ it.fromReader }, { -it.scenes }))
+                }
+            }
+        }
+        viewModelScope.launch {
+            preferences.map { it.aiSoundTakes }.distinctUntilChanged().collect { aiAmbience.takes = it; aiAmbience.bumpVersion() }
+        }
+        viewModelScope.launch {
+            aiAmbience.version.collect { _userSounds.value = withContext(Dispatchers.IO) { aiAmbience.userSounds() } }
+        }
+        // how many sounds are stored, and the space they take (all books)
+        viewModelScope.launch {
+            aiAmbience.version.collect {
+                _aiStoreInfo.value = withContext(Dispatchers.IO) {
+                    val n = aiAmbience.cacheCount()
+                    if (n == 0) "No sounds stored yet"
+                    else "$n sound${if (n == 1) "" else "s"} stored · ${aiAmbience.cacheMb().coerceAtLeast(1)} MB, shared by all your books"
                 }
             }
         }
@@ -540,8 +637,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                     withContext(Dispatchers.IO) {
                         val prompts = p.scenes.map { it.second }.distinct()
                         val missing = prompts.count { !aiAmbience.isReady(it) }
-                        "${prompts.size} sounds for this book" + (if (missing > 0) " · $missing still to make" else " · all ready") +
-                            " · ${aiAmbience.cacheMb()} MB stored"
+                        "${prompts.size} sounds for this book" + (if (missing > 0) " · $missing still to make" else " · all ready")
                     }
                 }
             }
@@ -556,9 +652,136 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { repository.updatePreferences { it.copy(roomAcousticsStrength = strength.coerceIn(0f, 1f)) } }
     }
 
-    private data class AiInputs(val plan: AiPlan?, val version: Int, val installed: Boolean, val preview: String?)
+    private data class AiInputs(val plan: AiPlan?, val version: Int, val installed: Boolean, val preview: String?, val overrides: List<SoundOverride>)
+
+    // ---- hand-picked sounds ----------------------------------------------------------------
+
+    private fun parseOverrides(lines: List<String>): List<SoundOverride> = lines.mapNotNull { line ->
+        val (r, choice) = line.split('|', limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null
+        val a = r.substringBefore('-').toIntOrNull() ?: return@mapNotNull null
+        val b = r.substringAfter('-').toIntOrNull() ?: return@mapNotNull null
+        SoundOverride(a..b, choice)
+    }
+
+    private fun overrideAt(list: List<SoundOverride>, i: Int): String? = list.lastOrNull { i in it.range }?.choice
+
+    /** The built-in sound and the AI prompt a choice stands for. */
+    private fun resolveChoice(choice: String): Pair<Ambience?, String?> = when {
+        choice.startsWith("kind:") -> runCatching { Ambience.valueOf(choice.removePrefix("kind:")) }.getOrNull()
+            ?.let { it to AmbiencePrompts.forScene(it, emptyList()) } ?: (null to null)
+        choice.startsWith("ai:") -> null to choice.removePrefix("ai:")
+        else -> null to null   // "none"
+    }
+
+    private fun applyOverrides(plan: AiPlan, overrides: List<SoundOverride>): AiPlan {
+        if (overrides.isEmpty()) return plan
+        val at = plan.promptAt.copyOf()
+        val scenes = plan.scenes.filter { (start, _) -> overrides.none { start in it.range } }.toMutableList()
+        for (o in overrides) {
+            val prompt = resolveChoice(o.choice).second
+            for (i in o.range) if (i in at.indices) at[i] = prompt
+            if (prompt != null) scenes += o.range.first to prompt
+        }
+        return AiPlan(scenes.sortedBy { it.first }, at)
+    }
+
+    /** The sentence the picker is about: the one being read if it's on screen, else the page's first. */
+    private fun pickerSentence(book: ParsedBook): Int {
+        val pb = playbackState.value
+        val page = _viewingPageIndex.value
+        if (book.allSentences.getOrNull(pb.currentSentenceIndex)?.pageIndex == page) return pb.currentSentenceIndex
+        return book.pages.getOrNull(page)?.paragraphs?.firstOrNull()?.sentences?.firstOrNull()?.index ?: pb.currentSentenceIndex
+    }
+
+    /** Opens the "choose the sound for this scene" dialog for the scene being read (or on screen). */
+    fun openSoundPicker() {
+        val book = _activeBook.value ?: return
+        viewModelScope.launch {
+            val idx = pickerSentence(book)
+            val amb = _ambiencePlan.value
+            val ai = _aiPlan.value
+            val overrides = _soundOverrides.value
+            // the scene: the run of sentences around idx with the same sound, within the chapter
+            fun key(i: Int) = overrideAt(overrides, i) ?: "${amb?.at(i)}|${ai?.promptAt?.getOrNull(i)}"
+            val chapter = book.allSentences.getOrNull(idx)?.chapterIndex
+            val k = key(idx)
+            var a = idx; var b = idx
+            while (a > 0 && book.allSentences[a - 1].chapterIndex == chapter && key(a - 1) == k) a--
+            while (b < book.totalSentences - 1 && book.allSentences[b + 1].chapterIndex == chapter && key(b + 1) == k) b++
+            val pages = book.allSentences[a].pageIndex + 1 to book.allSentences[b].pageIndex + 1
+            val snippet = book.allSentences[a].text.trim().let { if (it.length > 50) it.take(50).trimEnd() + "…" else it }
+            val where = (if (pages.first == pages.second) "page ${pages.first}" else "pages ${pages.first}–${pages.second}") + " · “$snippet”"
+            val autoKind = amb?.at(idx)
+            val basePrompt = _ruleAiPlan.value?.second?.promptAt?.getOrNull(idx)
+                ?: SceneReader.limit(_smartPicks.value).let { picks -> sceneSections(book).firstOrNull { idx in it.range }?.let { sec -> picks.firstOrNull { it.chapter == sec.index }?.prompt } }
+            val automatic = when {
+                autoKind != null -> ambienceShort(autoKind)
+                basePrompt != null -> "✨ " + basePrompt.substringBefore(",")
+                else -> "No sound"
+            }
+            val aiOn = stableAudioModels.state.value is ExtraInstallState.Installed
+            val sounds = withContext(Dispatchers.IO) {
+                // your own sounds, this book's sounds, then everything made for other books
+                (aiAmbience.userSounds() + _bookSounds.value.filter { it.ready }.map { it.prompt } + aiAmbience.storedPrompts())
+                    .distinct()
+                    .filter { aiOn || AiAmbience.isUserSound(it) }
+                    .map { p -> p to (if (AiAmbience.isUserSound(p)) "🎵 " + p.removePrefix(AiAmbience.USER_PREFIX) else "✨ " + p.substringBefore(",").trim()) }
+            }
+            _soundPicker.value = SoundPicker(a..b, where, automatic, overrideAt(overrides, idx), sounds, sounds.isNotEmpty())
+        }
+    }
+
+    fun closeSoundPicker() {
+        _soundPicker.value = null
+        previewAmbience(null); previewAiSound(null)
+    }
+
+    /** Remember [choice] for the picker's scene in this book ("none", "kind:X", "ai:<prompt>"); null = automatic. */
+    fun setSceneSound(choice: String?) {
+        val picker = _soundPicker.value ?: return
+        val book = _activeBook.value ?: return
+        closeSoundPicker()
+        viewModelScope.launch {
+            repository.updatePreferences { prefs ->
+                val kept = parseOverrides(prefs.ambienceOverrides[book.id].orEmpty())
+                    .filter { it.range.last < picker.range.first || it.range.first > picker.range.last }
+                val list = kept + listOfNotNull(choice?.let { SoundOverride(picker.range, it) })
+                val lines = list.map { "${it.range.first}-${it.range.last}|${it.choice}" }
+                prefs.copy(ambienceOverrides = if (lines.isEmpty()) prefs.ambienceOverrides - book.id else prefs.ambienceOverrides + (book.id to lines))
+            }
+        }
+    }
 
     private data class AmbienceTarget(val kind: Ambience?, val prompt: String?, val version: Int, val audible: Boolean, val gain: Float, val preview: Boolean = false)
+
+    // ---- the user's own sounds and sound length ------------------------------------------------
+
+
+    /** Adds an audio file the user picked as a sound they can choose for any scene. */
+    fun addUserSound(uri: Uri) {
+        viewModelScope.launch {
+            _userSoundError.value = null
+            val app = getApplication<Application>()
+            val name = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull()
+            }?.substringBeforeLast('.')?.take(40)?.ifBlank { null } ?: "Sound"
+            withContext(Dispatchers.Default) { runCatching { aiAmbience.addUserSound(app, uri, name) } }
+                .onFailure { _userSoundError.value = it.message ?: "Couldn't use that file" }
+        }
+    }
+
+    fun deleteUserSound(prompt: String) {
+        if (_aiPreview.value == prompt) previewAiSound(null)
+        viewModelScope.launch(Dispatchers.IO) { aiAmbience.deleteUserSound(prompt) }
+    }
+
+    fun setAiSoundTakes(takes: Int) {
+        viewModelScope.launch { repository.updatePreferences { it.copy(aiSoundTakes = takes.coerceIn(1, AiAmbience.MAX_TAKES)) } }
+    }
 
     fun setAiAmbience(enabled: Boolean) {
         viewModelScope.launch { repository.updatePreferences { it.copy(aiAmbience = enabled) } }
@@ -626,7 +849,9 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         previewJob = viewModelScope.launch {
             // the loop twice through, so you hear it wrap around (plus the fade-in)
             val loopSec = withContext(Dispatchers.IO) { aiAmbience.loop(prompt) }?.let { it.frames.toFloat() / it.rate } ?: 8f
-            delay(((2 * loopSec + 2.5f) * 1000).toLong())
+            // long loops: once through and past the loop point is enough
+            val playSec = if (loopSec > 12f) loopSec + 6f else 2 * loopSec + 2.5f
+            delay((playSec * 1000).toLong())
             _aiPreview.value = null
         }
     }

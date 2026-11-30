@@ -17,12 +17,48 @@ object AmbienceClips {
         val frames get() = samples.size / 2
     }
 
-    fun makeLoop(left: FloatArray, right: FloatArray, fromRate: Int, toRate: Int, crossfadeSec: Float = 1.5f): Loop {
-        var l = resample(removeDc(left), fromRate, toRate)
-        var r = resample(removeDc(right), fromRate, toRate)
-        // skip the first ~0.15 s: generated clips often start with a little swell
-        val skip = (toRate * 0.15f).toInt().coerceAtMost(l.size / 4)
-        l = l.copyOfRange(skip, l.size); r = r.copyOfRange(skip, r.size)
+    fun makeLoop(left: FloatArray, right: FloatArray, fromRate: Int, toRate: Int, crossfadeSec: Float = 1.5f): Loop =
+        makeLoop(listOf(left to right), fromRate, toRate, crossfadeSec)
+
+    /**
+     * A longer loop from several takes of the same sound (Stable Audio makes ~10 s at a time): each
+     * take is levelled, then they're joined end to start with crossfades, and the whole made seamless.
+     */
+    fun makeLoop(takes: List<Pair<FloatArray, FloatArray>>, fromRate: Int, toRate: Int, crossfadeSec: Float = 1.5f): Loop {
+        var l = FloatArray(0); var r = FloatArray(0)
+        for ((tl, tr) in takes) {
+            var a = resample(removeDc(tl), fromRate, toRate)
+            var b = resample(removeDc(tr), fromRate, toRate)
+            // skip the first ~0.15 s: generated clips often start with a little swell
+            val skip = (toRate * 0.15f).toInt().coerceAtMost(a.size / 4)
+            a = a.copyOfRange(skip, a.size); b = b.copyOfRange(skip, b.size)
+            if (takes.size > 1) level(a, b)
+            if (l.isEmpty()) { l = a; r = b; continue }
+            val xf = minOf((toRate * crossfadeSec).toInt(), a.size / 3, l.size / 3)
+            val nl = FloatArray(l.size + a.size - xf); val nr = FloatArray(nl.size)
+            System.arraycopy(l, 0, nl, 0, l.size - xf); System.arraycopy(r, 0, nr, 0, r.size - xf)
+            for (i in 0 until xf) {
+                val p = i.toFloat() / xf
+                val gIn = sin(p * PI / 2).toFloat(); val gOut = cos(p * PI / 2).toFloat()
+                nl[l.size - xf + i] = l[l.size - xf + i] * gOut + a[i] * gIn
+                nr[r.size - xf + i] = r[r.size - xf + i] * gOut + b[i] * gIn
+            }
+            System.arraycopy(a, xf, nl, l.size, a.size - xf); System.arraycopy(b, xf, nr, r.size, b.size - xf)
+            l = nl; r = nr
+        }
+        return loopify(l, r, toRate, crossfadeSec)
+    }
+
+    /** Scales a stereo pair to ~0.1 RMS (in place). */
+    private fun level(l: FloatArray, r: FloatArray) {
+        var sum = 0.0
+        for (i in l.indices) sum += l[i] * l[i] + r[i] * r[i]
+        val rms = sqrt(sum / (2.0 * l.size.coerceAtLeast(1))).toFloat()
+        if (rms > 1e-5f) { val g = 0.1f / rms; for (i in l.indices) { l[i] *= g; r[i] *= g } }
+    }
+
+    /** Makes [l]/[r] (already at [toRate]) seamless: the tail crossfades into the head. */
+    fun loopify(l: FloatArray, r: FloatArray, toRate: Int, crossfadeSec: Float = 1.5f): Loop {
         val xf = minOf((toRate * crossfadeSec).toInt(), l.size / 3)
         val len = l.size - xf
         val out = FloatArray(len * 2)

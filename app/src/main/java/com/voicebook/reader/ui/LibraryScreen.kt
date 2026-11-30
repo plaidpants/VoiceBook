@@ -1,5 +1,10 @@
 package com.voicebook.reader.ui
 
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -80,7 +85,22 @@ fun LibraryScreen(
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text("VoiceBook", fontWeight = FontWeight.Bold)
+                        // one line, shrunk to fit beside the engine chip (never split mid-word)
+                        val baseSize = MaterialTheme.typography.titleLarge.fontSize
+                        var titleSize by remember { mutableStateOf(baseSize) }
+                        var titleFits by remember { mutableStateOf(false) }
+                        Text(
+                            "VoiceBook",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = titleSize,
+                            maxLines = 1,
+                            softWrap = false,
+                            onTextLayout = { layout ->
+                                if (layout.hasVisualOverflow && titleSize.value > 12f) titleSize = titleSize * 0.92f
+                                else titleFits = true
+                            },
+                            modifier = Modifier.drawWithContent { if (titleFits) drawContent() }
+                        )
                     }
                 },
                 actions = {
@@ -118,7 +138,7 @@ fun LibraryScreen(
                                 TtsEngineType.POCKET_TTS -> "Pocket TTS"
                                 TtsEngineType.SYSTEM_TTS -> "System TTS"
                             }
-                            Text(chipText)
+                            Text(chipText, maxLines = 1)
                         },
                         leadingIcon = {
                             Icon(

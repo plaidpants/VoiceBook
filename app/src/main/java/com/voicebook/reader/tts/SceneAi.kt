@@ -178,7 +178,8 @@ class SceneReaderService(context: Context, private val models: SceneModelManager
     private val _status = MutableStateFlow(Status())
     val status: StateFlow<Status> = _status.asStateFlow()
 
-    private fun file(bookId: String) = File(dir, bookId.hashCode().toUInt().toString(16) + ".tsv")
+    // v2: answers are per section (~3,000 words), not per chapter
+    private fun file(bookId: String) = File(dir, bookId.hashCode().toUInt().toString(16) + ".v2.tsv")
 
     /** Answers saved for [bookId] so far (and whether the whole book has been read). */
     fun saved(bookId: String): Pair<List<SceneReader.Pick>, Boolean> {

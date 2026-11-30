@@ -42,7 +42,8 @@ object BookLoader {
                 title = fallbackTitle,
                 author = "Local Text File",
                 format = BookFormat.TXT,
-                rawChapters = listOf(RawChapter(title = fallbackTitle, paragraphs = paragraphs))
+                // "Chapter 1", "PART TWO", "XII" ... written as plain lines become chapters
+                rawChapters = TextChapters.split(paragraphs, fallbackTitle)
             )
         }
     }

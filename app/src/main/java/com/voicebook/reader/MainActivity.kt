@@ -81,6 +81,13 @@ private fun VoiceBookApp(
     val nowPlayingSound by viewModel.nowPlayingSound.collectAsState()
     val bookSounds by viewModel.bookSounds.collectAsState()
     val aiPreview by viewModel.aiPreview.collectAsState()
+    val aiStoreInfo by viewModel.aiStoreInfo.collectAsState()
+    val soundPicker by viewModel.soundPicker.collectAsState()
+    val userSounds by viewModel.userSounds.collectAsState()
+    val userSoundError by viewModel.userSoundError.collectAsState()
+    val addUserSoundLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) viewModel.addUserSound(uri) }
     val ambienceSummary by viewModel.ambienceSummary.collectAsState()
     val ambiencePreview by viewModel.ambiencePreview.collectAsState()
     val currentSpace by viewModel.currentSpace.collectAsState()
@@ -213,8 +220,20 @@ private fun VoiceBookApp(
             onUserScrolledAway = viewModel::stopFollowingPlayback,
             onReturnToNarration = viewModel::returnToNarration,
             onFontSizeChange = viewModel::setFontSize,
-            pageScene = pageSceneLabel
+            pageScene = pageSceneLabel,
+            onEditSceneSound = viewModel::openSoundPicker
         )
+        soundPicker?.let { picker ->
+            com.voicebook.reader.ui.SoundPickerDialog(
+                picker = picker,
+                previewKind = ambiencePreview,
+                previewAi = aiPreview,
+                onPreviewKind = viewModel::previewAmbience,
+                onPreviewAi = viewModel::previewAiSound,
+                onChoose = viewModel::setSceneSound,
+                onDismiss = viewModel::closeSoundPicker
+            )
+        }
 
         if (showDisplaySheet) {
             DisplaySettingsSheet(
@@ -303,6 +322,12 @@ private fun VoiceBookApp(
             onPreviewAiSound = viewModel::previewAiSound,
             onMakeAiSound = viewModel::makeAiSound,
             onRemakeAiSound = viewModel::remakeAiSound,
+            aiStoreInfo = aiStoreInfo,
+            userSounds = userSounds,
+            userSoundError = userSoundError,
+            onAddUserSound = { addUserSoundLauncher.launch(arrayOf("audio/*")) },
+            onDeleteUserSound = viewModel::deleteUserSound,
+            onSetAiSoundTakes = viewModel::setAiSoundTakes,
             smartScenes = com.voicebook.reader.ui.SmartScenesUi(
                 supported = viewModel.sceneReaderSupported,
                 state = sceneModelState,

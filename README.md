@@ -1,6 +1,7 @@
 # VoiceBook
 
-An Android ebook reader (EPUB, Word .docx and plain text) that reads books aloud with on-device neural
+An Android ebook reader (EPUB, Word .docx and plain text — chapter headings written as plain lines,
+like "Chapter 1", "PART TWO" or "XII", become chapters) that reads books aloud with on-device neural
 text-to-speech. Everything runs on the phone: no account, no cloud, no telemetry.
 
 ## Speech engines
@@ -55,6 +56,10 @@ All optional, each with its own switch in Voice Settings.
   matching reverb to the voice, narrator included.
 - The setting and room for the page you're looking at are shown under the page slider, so you can
   see them while scrubbing through the book.
+- Your own sounds: add a recording from the phone (MP3, M4A, OGG, WAV…, up to a minute, looped) and
+  choose it for any scene; no AI model needed.
+- Got a scene wrong? Tap that label to choose the sound for the scene being read: automatic, none,
+  any built-in sound or any AI sound you've made. The choice is remembered for that book (✎).
 
 ### AI background sounds (Stable Audio Open Small)
 
@@ -64,14 +69,17 @@ the four files). It makes a recorded-sounding loop for each scene, once, in the 
 keeps it (~1 MB each); the built-in sound plays until it's ready. Runs on the CPU with LiteRT —
 about 20–60 s per sound on a Snapdragon 865. In settings you can hear each of the book's sounds
 (the loop plays twice), make missing ones, and *Remake* one you don't like (a different take).
+New sounds can be about 8, 17 or 25 s long: longer ones join 1–3 takes, so they repeat less but
+take that many times longer to make — worth raising as phones get faster.
 
 ### Smart scenes (Qwen3 4B via llama.cpp)
 
 Optional, ~2.5 GB, Apache 2.0, from <https://huggingface.co/ggml-org/Qwen3-4B-GGUF> (no token; the
-download resumes if cut off). For chapters the word rules leave empty, a small language model reads
-a word cloud of the chapter and a few narration passages, names the kind of place (a kitchen, a
+download resumes if cut off). The book is cut into sections of about 3,000 words (at paragraph and
+scene breaks); for sections the word rules leave empty, a small language model reads a word cloud
+of the section and a few narration passages, names the kind of place (a kitchen, a
 ship's deck, a factory floor…) and what it sounds like, and that becomes an AI sound. Each book is
-read once in the background at low priority (about 25 s per chapter on a Snapdragon 865); answers
+read once in the background at low priority (about 25 s per section on a Snapdragon 865); answers
 are kept per book and the model's ~3 GB of memory is freed when it's done. 64-bit phones only.
 
 ## Building

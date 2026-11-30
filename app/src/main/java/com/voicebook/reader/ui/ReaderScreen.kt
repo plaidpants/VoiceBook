@@ -1,5 +1,6 @@
 package com.voicebook.reader.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.slideInHorizontally
@@ -177,7 +178,9 @@ fun ReaderScreen(
     onReturnToNarration: () -> Unit = {},
     onFontSizeChange: (Float) -> Unit = {},
     /** Detected ambience / room for the page on screen (see ReaderViewModel.pageSceneLabel). */
-    pageScene: String? = null
+    pageScene: String? = null,
+    /** Tapping the sound label: choose the background sound for this scene. */
+    onEditSceneSound: () -> Unit = {}
 ) {
     // Pinch-to-zoom text size: previewed live while pinching, saved when the fingers lift.
     var pinchFontSp by remember { mutableStateOf<Float?>(null) }
@@ -313,7 +316,8 @@ fun ReaderScreen(
                 onTogglePlayPause = onTogglePlayPause,
                 onStepSentence = onStepSentence,
                 onOpenVoiceSettings = onOpenVoiceSettings,
-                pageScene = pageScene
+                pageScene = pageScene,
+                onEditSceneSound = onEditSceneSound
             )
         }
     ) { padding ->
@@ -365,6 +369,8 @@ fun ReaderScreen(
                     )
                 }
         ) {
+            val awayFromReading = !followPlayback &&
+                (playbackState.isPlaying || viewingPageIndex != playbackState.currentPageIndex)
             // Page turns slide: forward pages come in from the right, backward from the left.
             AnimatedContent(
                 targetState = viewingPageIndex,
@@ -438,12 +444,12 @@ fun ReaderScreen(
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(24.dp))
+                    // Room to scroll the last lines up above the "Back to reading position" button
+                    // (56 dp button + its 16 dp margin + a little air) so nothing stays hidden under it.
+                    Spacer(modifier = Modifier.height(if (awayFromReading) 96.dp else 24.dp))
                 }
             }
 
-            val awayFromReading = !followPlayback &&
-                (playbackState.isPlaying || viewingPageIndex != playbackState.currentPageIndex)
             if (awayFromReading) {
                 ExtendedFloatingActionButton(
                     onClick = onReturnToNarration,
@@ -594,7 +600,8 @@ private fun ReaderBottomBar(
     onTogglePlayPause: () -> Unit,
     onStepSentence: (Int) -> Unit,
     onOpenVoiceSettings: () -> Unit,
-    pageScene: String? = null
+    pageScene: String? = null,
+    onEditSceneSound: () -> Unit = {}
 ) {
     val voiceLabel = when (preferences.engineType) {
         TtsEngineType.KOKORO_AI -> KokoroVoices.findBySpeakerId(preferences.kokoroSpeakerId).name
@@ -708,7 +715,10 @@ private fun ReaderBottomBar(
                     color = colors.mutedText,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth().padding(start = 42.dp, end = 6.dp, bottom = 2.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onEditSceneSound)   // choose a different sound for this scene
+                        .padding(start = 42.dp, end = 6.dp, top = 2.dp, bottom = 4.dp)
                 )
             }
 
@@ -719,6 +729,12 @@ private fun ReaderBottomBar(
             ) {
                 AssistChip(
                     onClick = onOpenVoiceSettings,
+                    // follow the reading theme (the app theme's purple is unreadable on the dark page)
+                    colors = androidx.compose.material3.AssistChipDefaults.assistChipColors(
+                        labelColor = colors.text,
+                        leadingIconContentColor = colors.text
+                    ),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, colors.mutedText),
                     label = {
                         Text(
                             text = "$voiceLabel • ${String.format("%.2gx", preferences.speechSpeed)}",
