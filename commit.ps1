@@ -82,8 +82,9 @@ if ($useFile) {
     Move-Item -Force $msgFile (Join-Path $PSScriptRoot ".git\COMMIT_MSG.used.txt")
 } else {
 if (-not $Message) {
-    $default = "Media notification, gapless playback with sentence grouping, auto-follow scrolling, pinch zoom, DOCX support, Chatterbox voice cloning, stability fixes"
+    $default = "Updates"
     Write-Host ""
+    Write-Host "No prepared message (.git\COMMIT_MSG.txt) - type one now." -ForegroundColor Yellow
     $Message = Read-Host "Commit message [Enter = '$default']"
     if (-not $Message) { $Message = $default }
 }
